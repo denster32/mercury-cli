@@ -46,14 +46,15 @@ impl UndoError {
 }
 
 /// One file recorded in a pre-write undo snapshot.
+///
+/// `original` is `Some(text)` when the file existed before the write and `None`
+/// when mercury created a brand-new file (so undo removes it).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UndoFileEntry {
     pub path: PathBuf,
-    pub original: String,
+    #[serde(default)]
+    pub original: Option<String>,
     pub post_write_hash: String,
-    /// True when the file did not exist before mercury wrote it (e.g. `gen --output`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub created: bool,
 }
 
 /// Persisted pre-write snapshot for a single `edit`, `fill`, `batch`, or `gen` write run.
@@ -102,6 +103,8 @@ pub struct UndoReport {
     pub command: String,
     pub timestamp: String,
     pub restored: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diffs: Option<Vec<UndoFileDiff>>,
 }
@@ -382,8 +385,8 @@ where
 
     for entry in &snapshot.files {
         let disk = tokio::fs::read(&entry.path).await;
-        let action = if entry.created {
-            match &disk {
+        let action = match entry.original.as_deref() {
+            None => match &disk {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => EntryAction::AlreadyRestored,
                 Ok(bytes) => {
                     if !force && content_hash(bytes) != entry.post_write_hash {
@@ -397,11 +400,10 @@ where
                     }
                     EntryAction::RemoveCreated
                 }
-            }
-        } else {
-            match &disk {
+            },
+            Some(orig) => match &disk {
                 Ok(bytes) => {
-                    if bytes.as_slice() == entry.original.as_bytes() {
+                    if bytes.as_slice() == orig.as_bytes() {
                         EntryAction::AlreadyRestored
                     } else {
                         if !force && content_hash(bytes) != entry.post_write_hash {
@@ -422,7 +424,7 @@ where
                     }
                     EntryAction::WriteOriginal
                 }
-            }
+            },
         };
         actions.push(action);
 
@@ -431,13 +433,13 @@ where
                 Ok(bytes) => String::from_utf8_lossy(bytes).into_owned(),
                 Err(_) => String::new(),
             };
-            let target = if entry.created { "" } else { &entry.original };
+            let target = entry.original.as_deref().unwrap_or("");
             let path_str = entry.path.display().to_string();
             let diff = crate::tasks::unified_diff(&path_str, &current, target);
             diff_list.push(UndoFileDiff {
                 path: path_str,
                 diff,
-                created: entry.created,
+                created: entry.original.is_none(),
             });
         }
     }
@@ -450,11 +452,16 @@ where
         .into());
     }
 
-    let restored: Vec<String> = snapshot
-        .files
-        .iter()
-        .map(|f| f.path.display().to_string())
-        .collect();
+    let mut restored = Vec::new();
+    let mut removed = Vec::new();
+    for entry in &snapshot.files {
+        let display = entry.path.display().to_string();
+        if entry.original.is_some() {
+            restored.push(display);
+        } else {
+            removed.push(display);
+        }
+    }
 
     if !dry_run {
         let mut errors = Vec::new();
@@ -469,7 +476,7 @@ where
         if !write_entries.is_empty() {
             let items: Vec<(&Path, &str)> = write_entries
                 .iter()
-                .map(|f| (f.path.as_path(), f.original.as_str()))
+                .filter_map(|f| f.original.as_deref().map(|orig| (f.path.as_path(), orig)))
                 .collect();
             let results = writer(&items, concurrency).await;
             for (entry, res) in write_entries.iter().zip(results) {
@@ -484,7 +491,7 @@ where
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => {
-                        errors.push(format!("{}: {e}", entry.path.display()));
+                        errors.push(format!("{}: {e:#}", entry.path.display()));
                     }
                 }
             }
@@ -508,6 +515,7 @@ where
         command: snapshot.command,
         timestamp: snapshot.timestamp,
         restored,
+        removed,
         diffs,
     })
 }
@@ -602,9 +610,8 @@ mod tests {
             "edit",
             vec![UndoFileEntry {
                 path: file.clone(),
-                original: "fn before() {}\n".to_string(),
+                original: Some("fn before() {}\n".to_string()),
                 post_write_hash: content_hash(b"fn after() {}\n"),
-                created: false,
             }],
         )
         .await
@@ -650,9 +657,8 @@ mod tests {
                 "edit",
                 vec![UndoFileEntry {
                     path: file.clone(),
-                    original: format!("v{i}\n"),
+                    original: Some(format!("v{i}\n")),
                     post_write_hash: content_hash(b"fn before() {}\n"),
-                    created: false,
                 }],
             )
             .await
@@ -678,9 +684,8 @@ mod tests {
             "edit",
             vec![UndoFileEntry {
                 path: a.clone(),
-                original: "a_before\n".into(),
+                original: Some("a_before\n".into()),
                 post_write_hash: content_hash(b"a_after\n"),
-                created: false,
             }],
         )
         .await
@@ -693,9 +698,8 @@ mod tests {
             "fill",
             vec![UndoFileEntry {
                 path: b.clone(),
-                original: "b_before\n".into(),
+                original: Some("b_before\n".into()),
                 post_write_hash: content_hash(b"b_after\n"),
-                created: false,
             }],
         )
         .await
@@ -768,15 +772,13 @@ mod tests {
             vec![
                 UndoFileEntry {
                     path: a.clone(),
-                    original: "a_orig\n".into(),
+                    original: Some("a_orig\n".into()),
                     post_write_hash: content_hash(b"a_new\n"),
-                    created: false,
                 },
                 UndoFileEntry {
                     path: b.clone(),
-                    original: "b_orig\n".into(),
+                    original: Some("b_orig\n".into()),
                     post_write_hash: content_hash(b"b_new\n"),
-                    created: false,
                 },
             ],
         )
@@ -852,30 +854,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn created_file_undo_removes_file_and_v1_json_defaults_created_false() {
-        // Backward compatibility: v1 JSON without `created` deserializes with `created == false`.
-        let v1_json = r#"{"path":"foo.rs","original":"old","post_write_hash":"fnv1a128:00000000000000000000000000000000"}"#;
-        let parsed: UndoFileEntry = serde_json::from_str(v1_json).unwrap();
-        assert!(!parsed.created);
-
+    async fn v1_snapshot_deserializes_and_restores_without_regression() {
         let state_dir = tempfile::tempdir().unwrap();
         let work_dir = tempfile::tempdir().unwrap();
-        let created_path = ops::normalize_target_path(&work_dir.path().join("generated.rs"));
-        std::fs::write(&created_path, "fn gen() {}\n").unwrap();
+        let file = ops::normalize_target_path(&work_dir.path().join("legacy.rs"));
+        std::fs::write(&file, "fn after_v1() {}\n").unwrap();
 
-        save_snapshot(
+        let ws_dir = workspace_undo_dir(state_dir.path(), work_dir.path());
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let v1_json = serde_json::json!({
+            "version": 1,
+            "id": "00000000000000000001-deadbeef",
+            "timestamp": "2026-01-01T00:00:00.000Z",
+            "workspace": work_dir.path().display().to_string(),
+            "command": "edit",
+            "files": [{
+                "path": file,
+                "original": "fn before_v1() {}\n",
+                "post_write_hash": content_hash(b"fn after_v1() {}\n"),
+            }]
+        });
+        std::fs::write(
+            ws_dir.join("00000000000000000001-deadbeef.json"),
+            serde_json::to_string_pretty(&v1_json).unwrap(),
+        )
+        .unwrap();
+
+        let report = restore_latest(state_dir.path(), work_dir.path(), false, false, 4)
+            .await
+            .unwrap();
+        assert_eq!(report.restored, vec![file.display().to_string()]);
+        assert!(report.removed.is_empty());
+        let serialized = serde_json::to_value(&report).unwrap();
+        assert!(
+            serialized.get("removed").is_none(),
+            "empty removed array must be omitted from JSON: {serialized}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "fn before_v1() {}\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_file_snapshot_removes_file_and_preserves_parent_dir() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let work_dir = tempfile::tempdir().unwrap();
+        let nested_dir = work_dir.path().join("nested");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        let file = ops::normalize_target_path(&nested_dir.join("generated.txt"));
+        std::fs::write(&file, "generated content\n").unwrap();
+
+        let snap = save_snapshot(
             state_dir.path(),
             work_dir.path(),
             "gen",
             vec![UndoFileEntry {
-                path: created_path.clone(),
-                original: String::new(),
-                post_write_hash: content_hash(b"fn gen() {}\n"),
-                created: true,
+                path: file.clone(),
+                original: None,
+                post_write_hash: content_hash(b"generated content\n"),
             }],
         )
         .await
         .unwrap();
+        assert_eq!(snap.command, "gen");
 
         // Preview diff shows removal of created file content without deleting it.
         let preview = restore_snapshot(
@@ -889,25 +931,30 @@ mod tests {
         )
         .await
         .unwrap();
+        assert!(preview.restored.is_empty());
+        assert_eq!(preview.removed, vec![file.display().to_string()]);
         let diffs = preview.diffs.unwrap();
         assert_eq!(diffs.len(), 1);
         assert!(diffs[0].created);
-        assert!(diffs[0].diff.contains("-fn gen() {}"));
-        assert!(created_path.exists());
+        assert!(diffs[0].diff.contains("-generated content"));
+        assert!(file.exists());
 
-        // Restore removes the created file and consumes the snapshot.
-        let restored = restore_snapshot(
-            state_dir.path(),
-            work_dir.path(),
-            None,
-            false,
-            false,
-            false,
-            4,
-        )
-        .await
-        .unwrap();
-        assert!(restored.ok);
-        assert!(!created_path.exists());
+        // Drift detection refuses removal if the created file changed after gen.
+        std::fs::write(&file, "edited by user\n").unwrap();
+        let drift = restore_latest(state_dir.path(), work_dir.path(), false, false, 4)
+            .await
+            .unwrap_err();
+        let undo_err = drift.downcast_ref::<UndoError>().expect("UndoError::Drift");
+        assert_eq!(undo_err.error_code(), "undo_drift");
+        assert!(file.exists());
+
+        // --force removes the file while preserving its parent directory.
+        let forced = restore_latest(state_dir.path(), work_dir.path(), true, false, 4)
+            .await
+            .unwrap();
+        assert!(forced.restored.is_empty());
+        assert_eq!(forced.removed, vec![file.display().to_string()]);
+        assert!(!file.exists());
+        assert!(nested_dir.is_dir());
     }
 }

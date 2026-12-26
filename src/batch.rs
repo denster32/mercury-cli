@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
@@ -178,6 +178,8 @@ pub enum Job {
     Gen {
         id: Value,
         req: GenRequest,
+        context: Vec<PathBuf>,
+        include_ignored: bool,
         no_instructions: bool,
         profile: Option<String>,
         raw_line: String,
@@ -292,6 +294,8 @@ async fn parse_job_value(
             }
             tasks::validate_edit_selectors(lines.as_deref(), regex.as_deref(), symbol.as_deref())
                 .map_err(|e| UsageError::new(format!("{label}: {e}")))?;
+            ops::validate_context_globs(&context, include_ignored)
+                .map_err(|e| UsageError::new(format!("{label}: {e:#}")))?;
             Job::File {
                 id: id.unwrap_or_else(default_id),
                 job: FileJob {
@@ -329,6 +333,8 @@ async fn parse_job_value(
                 tasks::validate_fill_marker(m)
                     .map_err(|e| UsageError::new(format!("{label}: {e}")))?;
             }
+            ops::validate_context_globs(&context, include_ignored)
+                .map_err(|e| UsageError::new(format!("{label}: {e:#}")))?;
             Job::File {
                 id: id.unwrap_or_else(default_id),
                 job: FileJob {
@@ -376,24 +382,23 @@ async fn parse_job_value(
                 ),
                 None => None,
             };
+            ops::validate_context_globs(&context, include_ignored)
+                .map_err(|e| UsageError::new(format!("{label}: {e:#}")))?;
             Job::Gen {
                 id: id.unwrap_or_else(default_id),
                 req: GenRequest {
                     prompt,
                     system,
                     instructions: None,
-                    context: ops::read_context_with_options(
-                        &context,
-                        ops::ContextOptions { include_ignored },
-                    )
-                    .await
-                    .with_context(|| label.to_string())?,
+                    context: Vec::new(),
                     history: Vec::new(),
                     code_only: code,
                     schema,
                     max_tokens: overrides.max_tokens,
                     temperature: overrides.temperature,
                 },
+                context,
+                include_ignored,
                 no_instructions,
                 profile: overrides.profile,
                 raw_line,
@@ -436,6 +441,88 @@ pub(crate) async fn parse_values(values: Vec<Value>) -> Result<Vec<Job>> {
         jobs.push(job);
     }
     Ok(jobs)
+}
+
+type ContextCache =
+    HashMap<(PathBuf, bool), Result<Arc<[(String, String)]>, (String, crate::ErrorInfo)>>;
+
+async fn load_context_cache<F, Fut>(
+    jobs: &[Job],
+    dups: &[Option<ops::DuplicateTargetError>],
+    mut read_entry: F,
+) -> ContextCache
+where
+    F: FnMut(PathBuf, bool) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<(String, String)>>>,
+{
+    let mut cache: ContextCache = HashMap::new();
+    for (job, dup) in jobs.iter().zip(dups) {
+        let (paths, include_ignored) = match job {
+            Job::File {
+                context,
+                include_ignored,
+                ..
+            } if dup.is_none() => (context, *include_ignored),
+            Job::File { .. } => continue,
+            Job::Gen {
+                context,
+                include_ignored,
+                ..
+            } => (context, *include_ignored),
+        };
+        for path in paths {
+            let key = (path.clone(), include_ignored);
+            if cache.contains_key(&key) {
+                continue;
+            }
+            let entry = read_entry(path.clone(), include_ignored)
+                .await
+                .map(Arc::<[(String, String)]>::from)
+                .map_err(|e| (format!("{e:#}"), crate::ErrorInfo::from_anyhow(&e)));
+            cache.insert(key, entry);
+        }
+    }
+    cache
+}
+
+fn push_cached_context<'a>(
+    out: &mut Vec<(&'a str, &'a str)>,
+    paths: &[PathBuf],
+    include_ignored: bool,
+    cache: &'a ContextCache,
+) -> Result<(), (String, crate::ErrorInfo)> {
+    for path in paths {
+        match cache.get(&(path.clone(), include_ignored)) {
+            Some(Ok(entries)) => {
+                out.extend(entries.iter().map(|(p, b)| (p.as_str(), b.as_str())));
+            }
+            Some(Err(err)) => return Err(err.clone()),
+            None => {
+                return Err((
+                    format!(
+                        "reading context file {}: missing from batch context cache",
+                        Path::new(path).display()
+                    ),
+                    crate::ErrorInfo::io(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_cached_context_arcs(
+    paths: &[PathBuf],
+    include_ignored: bool,
+    cache: &ContextCache,
+) -> Vec<Arc<[(String, String)]>> {
+    paths
+        .iter()
+        .filter_map(|path| match cache.get(&(path.clone(), include_ignored)) {
+            Some(Ok(entries)) => Some(Arc::clone(entries)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Run all jobs and optionally verify + roll back all written files if `opts.verify` is set.
@@ -561,7 +648,9 @@ struct FileOutcome {
     path: PathBuf,
     task: FileTask,
     client: Client,
-    opts: RunOptions,
+    extra_context: Vec<Arc<[(String, String)]>>,
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
     report: FileReport,
 }
 
@@ -639,16 +728,30 @@ where
     .await;
 
     let (verify, undo_saved) = {
+        let needs_repair_context =
+            opts.write && !opts.dry_run && opts.verify.is_some() && opts.verify_retries > 0;
         let mut targets: Vec<ops::RepairTarget<'_>> = outcomes
             .iter_mut()
             .filter_map(|outcome| match outcome {
-                JobOutcome::File(file) => Some(ops::RepairTarget {
-                    path: file.path.as_path(),
-                    report: &mut file.report,
-                    task: &file.task,
-                    client: &file.client,
-                    opts: &file.opts,
-                }),
+                JobOutcome::File(file) => {
+                    let mut context = Vec::new();
+                    if needs_repair_context {
+                        context.extend(opts.context.iter().map(|(p, b)| (p.as_str(), b.as_str())));
+                        for entries in &file.extra_context {
+                            context.extend(entries.iter().map(|(p, b)| (p.as_str(), b.as_str())));
+                        }
+                    }
+                    Some(ops::RepairTarget {
+                        path: file.path.as_path(),
+                        report: &mut file.report,
+                        task: &file.task,
+                        client: &file.client,
+                        opts,
+                        context,
+                        temperature: file.temperature,
+                        max_tokens: file.max_tokens,
+                    })
+                }
                 JobOutcome::Json(_) => None,
             })
             .collect();
@@ -677,14 +780,8 @@ async fn execute_outcomes<P>(
 where
     P: FnMut(ProgressEvent),
 {
-    let base_per_job = RunOptions {
-        write: false,
-        check_duplicates: false,
-        verify: None,
-        verify_retries: 0,
-        concurrency: opts.concurrency,
-        ..opts.clone()
-    };
+    let needs_repair_context =
+        opts.write && !opts.dry_run && opts.verify.is_some() && opts.verify_retries > 0;
     // Two jobs writing the same file would race; refuse the later duplicates.
     let mut dup_iter = if opts.write || opts.check_duplicates {
         let file_paths: Vec<PathBuf> = jobs
@@ -711,6 +808,11 @@ where
             Job::Gen { .. } => None,
         })
         .collect();
+    let context_cache = load_context_cache(&jobs, &dups, |path, include_ignored| async move {
+        ops::read_context_with_options(&[path], ops::ContextOptions { include_ignored }).await
+    })
+    .await;
+    let context_cache = &context_cache;
     let concurrency = if opts.dry_run { 1 } else { opts.concurrency };
     let sem = permits.unwrap_or_else(|| Arc::new(Semaphore::new(concurrency.max(1))));
     let stop = AtomicBool::new(false);
@@ -725,7 +827,6 @@ where
         &stop,
         opts.shutdown.clone(),
         |(job, dup)| {
-            let mut per_job = base_per_job.clone();
             let stop = &stop;
             let sem = Arc::clone(&sem);
             async move {
@@ -744,151 +845,155 @@ where
                         temperature,
                         profile,
                         ..
-                    } => {
-                        let job_client = match client.with_optional_profile(profile.as_deref()) {
-                            Ok(c) => c,
-                            Err(e) => {
-                                if fail_fast {
-                                    stop.store(true, Ordering::Release);
-                                }
-                                return JobOutcome::Json(job_error_json(
-                                    &id,
-                                    format!("{e:#}"),
-                                    &crate::ErrorInfo::from_anyhow(&e),
-                                ));
-                            }
-                        };
-                        if !context.is_empty() {
-                            match ops::read_context_with_options(
+                    } => match client.with_optional_profile(profile.as_deref()) {
+                        Err(e) => JobOutcome::Json(job_error_json(
+                            &id,
+                            format!("{e:#}"),
+                            &crate::ErrorInfo::from_anyhow(&e),
+                        )),
+                        Ok(job_client) => {
+                            let mut ctx = Vec::with_capacity(opts.context.len() + context.len());
+                            ctx.extend(opts.context.iter().map(|(p, b)| (p.as_str(), b.as_str())));
+                            match push_cached_context(
+                                &mut ctx,
                                 &context,
-                                ops::ContextOptions { include_ignored },
-                            )
-                            .await
-                            {
-                                Ok(ctx) => per_job.context.extend(ctx),
-                                Err(e) => {
-                                    if fail_fast {
-                                        stop.store(true, Ordering::Release);
-                                    }
-                                    return JobOutcome::Json(job_error_json(
-                                        &id,
-                                        format!("{e:#}"),
-                                        &crate::ErrorInfo::from_anyhow(&e),
-                                    ));
+                                include_ignored,
+                                context_cache,
+                            ) {
+                                Err((err, info)) => {
+                                    JobOutcome::Json(job_error_json(&id, err, &info))
+                                }
+                                Ok(()) => {
+                                    let path = job.path.clone();
+                                    let eff_temperature = temperature.or(opts.temperature);
+                                    let eff_max_tokens = max_tokens.or(opts.max_tokens);
+                                    let file = ops::run_one_with_context(
+                                        &job_client,
+                                        &job,
+                                        &ctx,
+                                        opts,
+                                        eff_temperature,
+                                        eff_max_tokens,
+                                        &sem,
+                                    )
+                                    .await;
+                                    let extra_context = if needs_repair_context {
+                                        collect_cached_context_arcs(
+                                            &context,
+                                            include_ignored,
+                                            context_cache,
+                                        )
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    JobOutcome::File(Box::new(FileOutcome {
+                                        id,
+                                        path,
+                                        task: job.task,
+                                        client: job_client,
+                                        extra_context,
+                                        temperature: eff_temperature,
+                                        max_tokens: eff_max_tokens,
+                                        report: file,
+                                    }))
                                 }
                             }
                         }
-                        let overrides = ExecOverrides {
-                            max_tokens,
-                            temperature,
-                            profile: None,
-                        };
-                        per_job = per_job.with_overrides(&overrides, None);
-                        let path = job.path.clone();
-                        let task = job.task.clone();
-                        let report = ops::run_jobs_with_normalized(
-                            &job_client,
-                            &[job],
-                            &per_job,
-                            None,
-                            Some(Arc::clone(&sem)),
-                        )
-                        .await;
-                        match report.files.into_iter().next() {
-                            Some(file) => JobOutcome::File(Box::new(FileOutcome {
-                                id,
-                                path,
-                                task,
-                                client: job_client,
-                                opts: per_job,
-                                report: file,
-                            })),
-                            None => JobOutcome::Json(job_error_json(
-                                &id,
-                                "interrupted",
-                                &crate::ErrorInfo::cancelled(),
-                            )),
-                        }
-                    }
+                    },
                     Job::Gen {
                         id,
                         mut req,
+                        context,
+                        include_ignored,
                         no_instructions,
                         profile,
                         ..
-                    } => {
-                        let job_client = match client.with_optional_profile(profile.as_deref()) {
-                            Ok(c) => c,
-                            Err(e) => {
-                                if fail_fast {
-                                    stop.store(true, Ordering::Release);
+                    } => match client.with_optional_profile(profile.as_deref()) {
+                        Err(e) => JobOutcome::Json(job_error_json(
+                            &id,
+                            format!("{e:#}"),
+                            &crate::ErrorInfo::from_anyhow(&e),
+                        )),
+                        Ok(job_client) => {
+                            let mut ctx = Vec::with_capacity(
+                                req.context.len() + context.len() + opts.context.len(),
+                            );
+                            ctx.extend(req.context.iter().map(|(p, b)| (p.as_str(), b.as_str())));
+                            match push_cached_context(
+                                &mut ctx,
+                                &context,
+                                include_ignored,
+                                context_cache,
+                            ) {
+                                Err((err, info)) => {
+                                    JobOutcome::Json(job_error_json(&id, err, &info))
                                 }
-                                return JobOutcome::Json(job_error_json(
-                                    &id,
-                                    format!("{e:#}"),
-                                    &crate::ErrorInfo::from_anyhow(&e),
-                                ));
-                            }
-                        };
-                        if !no_instructions && req.instructions.is_none() {
-                            req.instructions = opts.instructions.clone();
-                        }
-                        if !opts.context.is_empty() {
-                            req.context.extend(opts.context.iter().cloned());
-                        }
-                        let merged = opts.with_overrides(
-                            &ExecOverrides {
-                                max_tokens: req.max_tokens,
-                                temperature: req.temperature,
-                                profile: None,
-                            },
-                            None,
-                        );
-                        req.temperature = merged.temperature;
-                        req.max_tokens = merged.max_tokens;
-                        let v = if opts.dry_run {
-                            match DryRunPreview::for_gen(&job_client, &req) {
-                                Ok(preview) => json!({
-                                    "id": id,
-                                    "ok": true,
-                                    "dry_run": preview,
-                                }),
-                                Err(e) => job_error_json(
-                                    &id,
-                                    format!("{e:#}"),
-                                    &crate::ErrorInfo::from_anyhow(&e),
-                                ),
-                            }
-                        } else {
-                            let _permit = sem.acquire().await.expect("semaphore open");
-                            let res = tasks::generate(&job_client, &req).await;
-                            drop(_permit);
-                            match res {
-                                Ok(r) => {
-                                    let mut obj = serde_json::Map::new();
-                                    obj.insert("id".into(), json!(id));
-                                    obj.insert("ok".into(), json!(!r.truncated));
-                                    obj.insert("output".into(), json!(r.output));
-                                    obj.insert("truncated".into(), json!(r.truncated));
-                                    obj.insert("meta".into(), json!(r.meta));
-                                    if r.truncated {
-                                        obj.insert(
-                                            "error".into(),
-                                            json!(crate::OUTPUT_TRUNCATED_MSG),
-                                        );
-                                        crate::ErrorInfo::output_truncated().insert_into(&mut obj);
+                                Ok(()) => {
+                                    ctx.extend(
+                                        opts.context.iter().map(|(p, b)| (p.as_str(), b.as_str())),
+                                    );
+                                    if !no_instructions && req.instructions.is_none() {
+                                        req.instructions = opts.instructions.clone();
                                     }
-                                    serde_json::Value::Object(obj)
+                                    if req.temperature.is_none() {
+                                        req.temperature = opts.temperature;
+                                    }
+                                    if req.max_tokens.is_none() {
+                                        req.max_tokens = opts.max_tokens;
+                                    }
+                                    let v = if opts.dry_run {
+                                        match DryRunPreview::for_gen_with_context(
+                                            &job_client,
+                                            &req,
+                                            &ctx,
+                                        ) {
+                                            Ok(preview) => json!({
+                                                "id": id,
+                                                "ok": true,
+                                                "dry_run": preview,
+                                            }),
+                                            Err(e) => job_error_json(
+                                                &id,
+                                                format!("{e:#}"),
+                                                &crate::ErrorInfo::from_anyhow(&e),
+                                            ),
+                                        }
+                                    } else {
+                                        let _permit = sem.acquire().await.expect("semaphore open");
+                                        let res =
+                                            tasks::generate_with_context(&job_client, &req, &ctx)
+                                                .await;
+                                        drop(_permit);
+                                        match res {
+                                            Ok(r) => {
+                                                let mut obj = serde_json::Map::new();
+                                                obj.insert("id".into(), json!(id));
+                                                obj.insert("ok".into(), json!(!r.truncated));
+                                                obj.insert("output".into(), json!(r.output));
+                                                obj.insert("truncated".into(), json!(r.truncated));
+                                                obj.insert("meta".into(), json!(r.meta));
+                                                if r.truncated {
+                                                    obj.insert(
+                                                        "error".into(),
+                                                        json!(crate::OUTPUT_TRUNCATED_MSG),
+                                                    );
+                                                    crate::ErrorInfo::output_truncated()
+                                                        .insert_into(&mut obj);
+                                                }
+                                                serde_json::Value::Object(obj)
+                                            }
+                                            Err(e) => job_error_json(
+                                                &id,
+                                                format!("{e:#}"),
+                                                &crate::ErrorInfo::from_anyhow(&e),
+                                            ),
+                                        }
+                                    };
+                                    JobOutcome::Json(v)
                                 }
-                                Err(e) => job_error_json(
-                                    &id,
-                                    format!("{e:#}"),
-                                    &crate::ErrorInfo::from_anyhow(&e),
-                                ),
                             }
-                        };
-                        JobOutcome::Json(v)
-                    }
+                        }
+                    },
                 };
                 if fail_fast && !outcome.is_ok() {
                     stop.store(true, Ordering::Release);
@@ -959,27 +1064,31 @@ mod tests {
 
     #[tokio::test]
     async fn parses_gen_options_and_context() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx_path = dir.path().join("ctx.txt");
-        std::fs::write(&ctx_path, "context body").unwrap();
+        let missing_first = PathBuf::from("/nonexistent/batch-parse-test/first.txt");
+        let missing_second = PathBuf::from("/nonexistent/batch-parse-test/second.txt");
         let line = json!({
             "id": "g1",
             "op": "gen",
             "prompt": "do it",
-            "context": [ctx_path],
+            "context": [&missing_first, &missing_second],
             "max_tokens": 512,
             "temperature": 0.25
         })
         .to_string();
+        // parse must not read context files from disk; nonexistent paths succeed here.
         let jobs = parse(&line).await.unwrap();
         assert_eq!(jobs.len(), 1);
         match &jobs[0] {
             Job::Gen {
-                id, req, profile, ..
+                id,
+                req,
+                context,
+                profile,
+                ..
             } => {
                 assert_eq!(id, "g1");
-                assert_eq!(req.context.len(), 1);
-                assert_eq!(req.context[0].1, "context body");
+                assert!(req.context.is_empty());
+                assert_eq!(context, &vec![missing_first, missing_second]);
                 assert_eq!(req.max_tokens, Some(512));
                 assert_eq!(req.temperature, Some(0.25));
                 assert_eq!(profile.as_deref(), None);
@@ -988,12 +1097,37 @@ mod tests {
         }
     }
 
+    fn user_message(req: &Value) -> &str {
+        req["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "user")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+    }
+
     #[tokio::test]
-    async fn rejects_missing_gen_context_with_line_number() {
-        let line = "\n{\"id\":\"g1\",\"op\":\"gen\",\"prompt\":\"p\",\"context\":[\"/nonexistent/path/ctx.txt\"]}";
-        let err = parse(line).await.err().unwrap();
-        let msg = format!("{err:#}");
-        assert!(msg.contains("batch line 2"), "got: {msg}");
+    async fn defers_missing_gen_context_until_run() {
+        let missing = "/nonexistent/path/ctx.txt";
+        let line = json!({
+            "id": "g1",
+            "op": "gen",
+            "prompt": "p",
+            "context": [missing]
+        })
+        .to_string();
+        let jobs = parse(&line).await.unwrap();
+        let (client, recorded) = crate::test_support::mock_client("ok");
+        let results = run(&client, jobs, &RunOptions::default()).await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["id"], "g1");
+        assert_eq!(results[0]["ok"], false);
+        let err = results[0]["error"].as_str().unwrap();
+        assert!(err.contains("reading context file"), "got: {err}");
+        assert!(err.contains(missing), "got: {err}");
+        assert!(recorded.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1094,7 +1228,8 @@ mod tests {
         );
         assert!(matches!(
             &jobs[2],
-            Job::Gen { req, .. } if req.code_only && req.context.len() == 1
+            Job::Gen { req, context, .. }
+                if req.code_only && req.context.is_empty() && context == std::slice::from_ref(&ctx_path)
         ));
     }
 
@@ -1126,6 +1261,199 @@ mod tests {
         assert_eq!(reqs[0]["max_tokens"], 256);
         assert!((reqs[1]["temperature"].as_f64().unwrap() - 0.9).abs() < 1e-5);
         assert_eq!(reqs[1]["max_tokens"], 128);
+    }
+
+    #[tokio::test]
+    async fn deduplicates_shared_context_reads_and_preserves_prompt_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx_a = dir.path().join("ctx_a.txt");
+        let ctx_b = dir.path().join("ctx_b.txt");
+        let dup_only_ctx = dir.path().join("dup_only.txt");
+        let edit_file = dir.path().join("edit.txt");
+        let fill_file = dir.path().join("fill.txt");
+        std::fs::write(&ctx_a, "BODY_A").unwrap();
+        std::fs::write(&ctx_b, "BODY_B").unwrap();
+        std::fs::write(&dup_only_ctx, "DUP_ONLY").unwrap();
+        std::fs::write(&edit_file, "old\n").unwrap();
+        std::fs::write(&fill_file, "before\n// MERCURY:FILL\nafter\n").unwrap();
+
+        let input = [
+            json!({
+                "id": "e1",
+                "op": "edit",
+                "file": &edit_file,
+                "instruction": "change",
+                "context": [&ctx_a, &ctx_b]
+            }),
+            json!({
+                "id": "e_dup",
+                "op": "edit",
+                "file": &edit_file,
+                "instruction": "dup",
+                "context": [&dup_only_ctx]
+            }),
+            json!({
+                "id": "f1",
+                "op": "fill",
+                "file": &fill_file,
+                "context": [&ctx_a, &ctx_b]
+            }),
+            json!({
+                "id": "g1",
+                "op": "gen",
+                "prompt": "make something",
+                "context": [&ctx_a, &ctx_b]
+            }),
+        ]
+        .into_iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        // Verify load_context_cache reads each unique non-duplicate path exactly once.
+        let jobs_for_cache = parse(&input).await.unwrap();
+        let dups = vec![
+            None,
+            Some(ops::DuplicateTargetError {
+                canonical: edit_file.clone(),
+                first: edit_file.clone(),
+                second: edit_file.clone(),
+            }),
+            None,
+            None,
+        ];
+        let mut read_counts: HashMap<(PathBuf, bool), usize> = HashMap::new();
+        let cache = load_context_cache(&jobs_for_cache, &dups, |path, include_ignored| {
+            *read_counts
+                .entry((path.clone(), include_ignored))
+                .or_insert(0) += 1;
+            async move {
+                ops::read_context_with_options(&[path], ops::ContextOptions { include_ignored })
+                    .await
+            }
+        })
+        .await;
+        assert_eq!(read_counts.get(&(ctx_a.clone(), false)), Some(&1));
+        assert_eq!(read_counts.get(&(ctx_b.clone(), false)), Some(&1));
+        assert_eq!(read_counts.get(&(dup_only_ctx.clone(), false)), None);
+        assert_eq!(cache.len(), 2);
+
+        // Verify end-to-end prompts preserve exact context ordering for edit, fill, and gen.
+        let jobs = parse(&input).await.unwrap();
+        let (client, recorded) = crate::test_support::mock_client("```\nnew\n```");
+        let opts = RunOptions {
+            write: true,
+            concurrency: 1,
+            context: vec![("shared_opt.txt".into(), "OPT_BODY".into())],
+            ..Default::default()
+        };
+        let results = run(&client, jobs, &opts).await;
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0]["ok"], true);
+        assert_eq!(results[1]["ok"], false); // duplicate target rejected
+        assert_eq!(results[2]["ok"], true);
+        assert_eq!(results[3]["ok"], true);
+
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+
+        // Edit: opts.context followed by per-job context paths.
+        let edit_prompt = user_message(&reqs[0]);
+        let opt_pos = edit_prompt.find("OPT_BODY").unwrap();
+        let a_pos = edit_prompt.find("BODY_A").unwrap();
+        let b_pos = edit_prompt.find("BODY_B").unwrap();
+        assert!(
+            opt_pos < a_pos && a_pos < b_pos,
+            "edit prompt: {edit_prompt}"
+        );
+
+        // Fill: opts.context followed by per-job context paths.
+        let fill_prompt = user_message(&reqs[1]);
+        let opt_pos = fill_prompt.find("OPT_BODY").unwrap();
+        let a_pos = fill_prompt.find("BODY_A").unwrap();
+        let b_pos = fill_prompt.find("BODY_B").unwrap();
+        assert!(
+            opt_pos < a_pos && a_pos < b_pos,
+            "fill prompt: {fill_prompt}"
+        );
+
+        // Gen: per-job context paths followed by opts.context.
+        let gen_prompt = user_message(&reqs[2]);
+        let a_pos = gen_prompt.find("BODY_A").unwrap();
+        let b_pos = gen_prompt.find("BODY_B").unwrap();
+        let opt_pos = gen_prompt.find("OPT_BODY").unwrap();
+        assert!(a_pos < b_pos && b_pos < opt_pos, "gen prompt: {gen_prompt}");
+    }
+
+    #[tokio::test]
+    async fn missing_context_fails_only_affected_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid_ctx = dir.path().join("valid.txt");
+        let missing_ctx = dir.path().join("does_not_exist.txt");
+        let edit_file = dir.path().join("edit.txt");
+        let fill_file = dir.path().join("fill.txt");
+        std::fs::write(&valid_ctx, "VALID_CTX").unwrap();
+        std::fs::write(&edit_file, "old\n").unwrap();
+        std::fs::write(&fill_file, "before\n// MERCURY:FILL\nafter\n").unwrap();
+
+        let input = [
+            json!({
+                "id": "bad_gen",
+                "op": "gen",
+                "prompt": "p",
+                "context": [&missing_ctx]
+            }),
+            json!({
+                "id": "bad_edit",
+                "op": "edit",
+                "file": &edit_file,
+                "instruction": "x",
+                "context": [&missing_ctx]
+            }),
+            json!({
+                "id": "bad_fill",
+                "op": "fill",
+                "file": &fill_file,
+                "context": [&missing_ctx]
+            }),
+            json!({
+                "id": "good_gen",
+                "op": "gen",
+                "prompt": "p",
+                "context": [&valid_ctx]
+            }),
+            json!({
+                "id": "good_edit",
+                "op": "edit",
+                "file": &edit_file,
+                "instruction": "x",
+                "context": [&valid_ctx]
+            }),
+        ]
+        .into_iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let jobs = parse(&input).await.unwrap();
+        let (client, recorded) = crate::test_support::mock_client("```\nnew\n```");
+        let opts = RunOptions {
+            concurrency: 4,
+            ..Default::default()
+        };
+        let results = run(&client, jobs, &opts).await;
+        assert_eq!(results.len(), 5);
+
+        for (idx, res) in results.iter().enumerate().take(3) {
+            assert_eq!(res["ok"], false, "job {idx} should fail");
+            let err = res["error"].as_str().unwrap();
+            assert!(err.contains("reading context file"), "got: {err}");
+        }
+        assert_eq!(results[3]["id"], "good_gen");
+        assert_eq!(results[3]["ok"], true);
+        assert_eq!(results[4]["id"], "good_edit");
+        assert_eq!(results[4]["ok"], true);
+        assert_eq!(recorded.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -1532,17 +1860,13 @@ mod tests {
             );
         }
 
-        // Missing context file is a runtime I/O error (exit code 1), not UsageError.
-        let io_err = parse(
+        // Missing context file is deferred to run time (runtime failure, not UsageError).
+        let jobs = parse(
             "{\"op\":\"gen\",\"prompt\":\"p\",\"context\":[\"/nonexistent/mercury_ctx_file.txt\"]}",
         )
         .await
-        .err()
-        .unwrap();
-        assert!(
-            !io_err.chain().any(|c| c.is::<UsageError>()),
-            "missing context file should not be a UsageError, got: {io_err:#}"
-        );
+        .expect("gen context loading is deferred until run");
+        assert_eq!(jobs.len(), 1);
     }
 
     #[tokio::test]
