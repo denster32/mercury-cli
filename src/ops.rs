@@ -331,7 +331,20 @@ pub struct DryRunPreview {
 
 impl DryRunPreview {
     pub fn for_gen(client: &Client, req: &GenRequest) -> Result<Self> {
-        let (messages, chat_opts) = tasks::prepare_gen(req);
+        let context: Vec<(&str, &str)> = req
+            .context
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_str()))
+            .collect();
+        Self::for_gen_with_context(client, req, &context)
+    }
+
+    pub(crate) fn for_gen_with_context(
+        client: &Client,
+        req: &GenRequest,
+        context: &[(&str, &str)],
+    ) -> Result<Self> {
+        let (messages, chat_opts) = tasks::prepare_gen_with_context(req, context);
         let estimate = client.dry_run_charge(&messages, &chat_opts)?;
         Ok(Self {
             estimate,
@@ -448,10 +461,21 @@ enum FileRequest<'a> {
     Fill(FillRequest<'a>),
 }
 
+#[cfg(test)]
 fn build_file_request<'a>(
     job: &'a FileJob,
     original: &'a str,
     opts: &'a RunOptions,
+) -> Result<FileRequest<'a>> {
+    build_file_request_with_overrides(job, original, opts, opts.temperature, opts.max_tokens)
+}
+
+fn build_file_request_with_overrides<'a>(
+    job: &'a FileJob,
+    original: &'a str,
+    opts: &'a RunOptions,
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
 ) -> Result<FileRequest<'a>> {
     match &job.task {
         FileTask::Edit {
@@ -481,8 +505,8 @@ fn build_file_request<'a>(
                 context: &opts.context,
                 instructions,
                 system: system.as_deref(),
-                temperature: opts.temperature,
-                max_tokens: opts.max_tokens,
+                temperature,
+                max_tokens,
                 skip_safety_guards: *skip_safety_guards || opts.skip_safety_guards,
             }))
         }
@@ -503,17 +527,21 @@ fn build_file_request<'a>(
                 context: &opts.context,
                 instructions,
                 system: system.as_deref(),
-                temperature: opts.temperature,
-                max_tokens: opts.max_tokens,
+                temperature,
+                max_tokens,
             }))
         }
     }
 }
 
-fn dry_run_one(client: &Client, request: &FileRequest<'_>) -> Result<DryRunPreview> {
+fn dry_run_one(
+    client: &Client,
+    request: &FileRequest<'_>,
+    context: &[(&str, &str)],
+) -> Result<DryRunPreview> {
     match request {
         FileRequest::Edit(req) => {
-            let prepared = tasks::prepare_edit(req)?;
+            let prepared = tasks::prepare_edit_with_context(req, context)?;
             let estimate = client.dry_run_charge(&prepared.messages, &prepared.opts)?;
             Ok(DryRunPreview {
                 estimate,
@@ -523,7 +551,7 @@ fn dry_run_one(client: &Client, request: &FileRequest<'_>) -> Result<DryRunPrevi
             })
         }
         FileRequest::Fill(req) => {
-            let prepared = tasks::prepare_fill(req)?;
+            let prepared = tasks::prepare_fill_with_context(req, context)?;
             let mut total_estimate: Option<RequestEstimate> = None;
             let mut messages = Vec::new();
             let hole_lines: Vec<usize> = prepared.holes.iter().map(|h| h.line).collect();
@@ -575,6 +603,32 @@ async fn run_one(
     opts: &RunOptions,
     permits: &Arc<Semaphore>,
 ) -> FileReport {
+    let context: Vec<(&str, &str)> = opts
+        .context
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str()))
+        .collect();
+    run_one_with_context(
+        client,
+        job,
+        &context,
+        opts,
+        opts.temperature,
+        opts.max_tokens,
+        permits,
+    )
+    .await
+}
+
+pub(crate) async fn run_one_with_context(
+    client: &Client,
+    job: &FileJob,
+    context: &[(&str, &str)],
+    opts: &RunOptions,
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
+    permits: &Arc<Semaphore>,
+) -> FileReport {
     let original = match tokio::fs::read_to_string(&job.path).await {
         Ok(s) => s,
         Err(e) => {
@@ -585,7 +639,17 @@ async fn run_one(
             )
         }
     };
-    run_one_with_content(client, job, original, opts, permits).await
+    run_one_with_content_and_context(
+        client,
+        job,
+        original,
+        context,
+        opts,
+        temperature,
+        max_tokens,
+        permits,
+    )
+    .await
 }
 
 async fn run_one_with_content(
@@ -595,18 +659,48 @@ async fn run_one_with_content(
     opts: &RunOptions,
     permits: &Arc<Semaphore>,
 ) -> FileReport {
-    let request = match build_file_request(job, &original, opts) {
-        Ok(req) => req,
-        Err(e) => {
-            return failed(
-                &job.path,
-                format!("{e:#}"),
-                Some(crate::ErrorInfo::from_anyhow(&e)),
-            )
-        }
-    };
+    let context: Vec<(&str, &str)> = opts
+        .context
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str()))
+        .collect();
+    run_one_with_content_and_context(
+        client,
+        job,
+        original,
+        &context,
+        opts,
+        opts.temperature,
+        opts.max_tokens,
+        permits,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_one_with_content_and_context(
+    client: &Client,
+    job: &FileJob,
+    original: String,
+    context: &[(&str, &str)],
+    opts: &RunOptions,
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
+    permits: &Arc<Semaphore>,
+) -> FileReport {
+    let request =
+        match build_file_request_with_overrides(job, &original, opts, temperature, max_tokens) {
+            Ok(req) => req,
+            Err(e) => {
+                return failed(
+                    &job.path,
+                    format!("{e:#}"),
+                    Some(crate::ErrorInfo::from_anyhow(&e)),
+                )
+            }
+        };
     if opts.dry_run {
-        return match dry_run_one(client, &request) {
+        return match dry_run_one(client, &request, context) {
             Ok(preview) => FileReport {
                 ok: true,
                 error: None,
@@ -624,15 +718,19 @@ async fn run_one_with_content(
     let result = match request {
         FileRequest::Edit(req) => {
             let _permit = permits.acquire().await.expect("semaphore open");
-            tasks::edit(client, &req)
+            tasks::edit_with_context(client, &req, context)
                 .await
                 .map(|o| (o.new_content, o.meta))
         }
-        FileRequest::Fill(req) => {
-            tasks::fill_with_concurrency(client, &req, opts.concurrency, Some(Arc::clone(permits)))
-                .await
-                .map(|o| (o.new_content, o.meta))
-        }
+        FileRequest::Fill(req) => tasks::fill_with_context(
+            client,
+            &req,
+            context,
+            opts.concurrency,
+            Some(Arc::clone(permits)),
+        )
+        .await
+        .map(|o| (o.new_content, o.meta)),
     };
     match result {
         Err(e) => failed_with_meta(
@@ -807,17 +905,30 @@ pub fn validate_output_path(path: &Path) -> Result<()> {
 /// write to a unique exclusive temp file in the resolved target directory,
 /// sync, preserve permissions, then rename.
 pub async fn write_atomic(path: &Path, content: &str) -> Result<()> {
-    write_atomic_inner(path, content, false).await
+    write_atomic_inner(path, content, false, true).await
 }
 
 /// Like [`write_atomic`], but on Unix enforces mode `0o600` (both when creating
 /// new files and when replacing existing files) before writing any bytes so
 /// secret-bearing configs are never world-readable.
 pub async fn write_atomic_private(path: &Path, content: &str) -> Result<()> {
-    write_atomic_inner(path, content, true).await
+    write_atomic_inner(path, content, true, true).await
 }
 
-async fn write_atomic_inner(path: &Path, content: &str, private: bool) -> Result<()> {
+/// Like [`write_atomic_private`], but assumes the parent directory already
+/// exists instead of calling `create_dir_all` with default permissions.
+/// Callers that enforce `0o700` directory permissions can handle `NotFound`
+/// explicitly to recreate the parent directory privately.
+pub async fn write_atomic_private_in_existing_dir(path: &Path, content: &str) -> Result<()> {
+    write_atomic_inner(path, content, true, false).await
+}
+
+async fn write_atomic_inner(
+    path: &Path,
+    content: &str,
+    private: bool,
+    create_parent: bool,
+) -> Result<()> {
     let target = match tokio::fs::canonicalize(path).await {
         Ok(resolved) => resolved,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
@@ -837,9 +948,11 @@ async fn write_atomic_inner(path: &Path, content: &str, private: bool) -> Result
         .context("path has no file name")?
         .to_string_lossy();
 
-    tokio::fs::create_dir_all(dir)
-        .await
-        .with_context(|| format!("creating parent directory {}", dir.display()))?;
+    if create_parent {
+        tokio::fs::create_dir_all(dir)
+            .await
+            .with_context(|| format!("creating parent directory {}", dir.display()))?;
+    }
 
     let (tmp_path, file) = create_unique_temp(dir, &name, private).await?;
     let mut guard = TempFileGuard::new(tmp_path);
@@ -1342,10 +1455,10 @@ pub(crate) async fn run_unordered_in_order_with_stop_and_progress<I, T, Fut, F, 
     items: I,
     concurrency: usize,
     stop: &AtomicBool,
-    mut shutdown: Option<ShutdownRx>,
+    shutdown: Option<ShutdownRx>,
     mut f: F,
     mut on_skip: S,
-    mut on_complete: Option<P>,
+    on_complete: Option<P>,
 ) -> Vec<T>
 where
     I: IntoIterator,
@@ -1354,34 +1467,20 @@ where
     S: FnMut(I::Item) -> T,
     P: FnMut(usize, &T),
 {
-    let mut s = stream::iter(items.into_iter().enumerate())
-        .map(move |(idx, item)| {
+    run_unordered_in_order_with_progress(
+        items,
+        concurrency,
+        shutdown,
+        move |item| {
             if stop.load(Ordering::Acquire) {
-                Either::Left(std::future::ready((idx, on_skip(item))))
+                Either::Left(std::future::ready(on_skip(item)))
             } else {
-                let fut = f(item);
-                Either::Right(async move { (idx, fut.await) })
+                Either::Right(f(item))
             }
-        })
-        .buffer_unordered(concurrency.max(1));
-    let mut indexed: Vec<(usize, T)> = Vec::new();
-    loop {
-        let next = tokio::select! {
-            biased;
-            _ = wait_for_shutdown(&mut shutdown) => break,
-            item = s.next() => item,
-        };
-        let Some((idx, value)) = next else {
-            break;
-        };
-        if let Some(cb) = on_complete.as_mut() {
-            cb(idx, &value);
-        }
-        indexed.push((idx, value));
-    }
-    drop(s);
-    indexed.sort_unstable_by_key(|(idx, _)| *idx);
-    indexed.into_iter().map(|(_, value)| value).collect()
+        },
+        on_complete,
+    )
+    .await
 }
 
 /// Write multiple `(path, content)` pairs atomically with bounded concurrency,
@@ -1482,6 +1581,39 @@ pub async fn commit_selected_writes(
     .await
 }
 
+async fn save_undo_snapshot_entries(
+    command: &str,
+    snapshot_entries: Vec<crate::undo::UndoFileEntry>,
+) {
+    if snapshot_entries.is_empty() {
+        return;
+    }
+    if let (Some(undo_dir), Ok(cwd)) = (crate::config::default_undo_dir(), std::env::current_dir())
+    {
+        let workspace_root = crate::undo::resolve_workspace_root(&cwd);
+        if let Err(err) =
+            crate::undo::save_snapshot(&undo_dir, &workspace_root, command, snapshot_entries).await
+        {
+            eprintln!("mercury: warning: failed to save undo snapshot: {err:#}");
+        }
+    }
+}
+
+/// Record a single-file undo snapshot (e.g. for `mercury gen --output`).
+pub async fn save_single_file_undo_snapshot(
+    command: &str,
+    path: &Path,
+    original: Option<String>,
+    new_content: &str,
+) {
+    let entry = crate::undo::UndoFileEntry {
+        path: normalize_target_path(path),
+        original,
+        post_write_hash: crate::undo::content_hash(new_content.as_bytes()),
+    };
+    save_undo_snapshot_entries(command, vec![entry]).await;
+}
+
 async fn save_undo_snapshot_if_enabled(
     entries: &[(&Path, &FileReport)],
     opts: &RunOptions,
@@ -1510,23 +1642,11 @@ async fn save_undo_snapshot_if_enabled(
         let new_content = report.new_content.as_deref().unwrap_or_default();
         snapshot_entries.push(crate::undo::UndoFileEntry {
             path: canonical,
-            original: original.to_string(),
+            original: Some(original.to_string()),
             post_write_hash: crate::undo::content_hash(new_content.as_bytes()),
         });
     }
-    if !snapshot_entries.is_empty() {
-        if let (Some(undo_dir), Ok(cwd)) =
-            (crate::config::default_undo_dir(), std::env::current_dir())
-        {
-            let workspace_root = crate::undo::resolve_workspace_root(&cwd);
-            if let Err(err) =
-                crate::undo::save_snapshot(&undo_dir, &workspace_root, command, snapshot_entries)
-                    .await
-            {
-                eprintln!("mercury: warning: failed to save undo snapshot: {err:#}");
-            }
-        }
-    }
+    save_undo_snapshot_entries(command, snapshot_entries).await;
 }
 
 /// Target file and task metadata needed to re-run a repair pass after a failed `--verify`.
@@ -1536,6 +1656,9 @@ pub(crate) struct RepairTarget<'a> {
     pub task: &'a FileTask,
     pub client: &'a Client,
     pub opts: &'a RunOptions,
+    pub context: Vec<(&'a str, &'a str)>,
+    pub temperature: Option<f32>,
+    pub max_tokens: Option<u32>,
 }
 
 fn build_repair_instruction(task: &FileTask, verify: &VerifyReport) -> String {
@@ -1725,18 +1848,18 @@ where
                         original: candidate,
                         instruction: &instruction,
                         range: None,
-                        context: &target.opts.context,
+                        context: &[],
                         instructions,
                         system,
-                        temperature: target.opts.temperature,
-                        max_tokens: target.opts.max_tokens,
+                        temperature: target.temperature,
+                        max_tokens: target.max_tokens,
                         skip_safety_guards: task_skip_guards || target.opts.skip_safety_guards,
                     };
                     let _permit = sem.acquire().await.expect("semaphore open");
                     if let Some(sig) = shutdown_signal(shutdown.as_ref()) {
                         anyhow::bail!("interrupted by {}", signal_label(sig));
                     }
-                    tasks::edit(target.client, &req).await
+                    tasks::edit_with_context(target.client, &req, &target.context).await
                 }
             })
             .await;
@@ -2138,6 +2261,16 @@ where
     }
 
     let verify = {
+        let needs_repair_context =
+            opts.write && !opts.dry_run && opts.verify.is_some() && opts.verify_retries > 0;
+        let opts_context: Vec<(&str, &str)> = if needs_repair_context {
+            opts.context
+                .iter()
+                .map(|(p, b)| (p.as_str(), b.as_str()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut targets: Vec<RepairTarget<'_>> = jobs
             .iter()
             .zip(files.iter_mut())
@@ -2147,6 +2280,9 @@ where
                 task: &job.task,
                 client,
                 opts,
+                context: opts_context.clone(),
+                temperature: opts.temperature,
+                max_tokens: opts.max_tokens,
             })
             .collect();
         commit_and_verify_with_retries(&mut targets, opts, &sem, Some(&mut usage), writer).await
@@ -2319,7 +2455,7 @@ fn compile_non_dot_segment(chars: &[char], re: &mut String) {
 const MAX_DIAGNOSTIC_PROBE_ENTRIES: usize = 256;
 
 /// Options controlling how [`read_context_with_options`] expands directories, globs, and URLs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ContextOptions {
     /// When true, include `.gitignore`-ignored and hidden files when expanding
     /// directories and globs (VCS/build noise directories in `is_skipped_dir`
@@ -3300,6 +3436,34 @@ async fn fetch_context_url(raw_url: &str) -> Result<String> {
             timeout.as_secs_f64()
         )
     })?
+}
+
+/// Validate glob syntax and URL policy for context paths without reading
+/// file contents from disk or fetching remote URLs.
+pub(crate) fn validate_context_globs(paths: &[PathBuf], opts: ContextOptions) -> Result<()> {
+    for p in paths {
+        if let Some(url) = is_context_url(p) {
+            if !opts.allow_urls {
+                return Err(UsageError::new(format!(
+                    "remote context URLs are disabled by policy: {url}"
+                ))
+                .into());
+            }
+            continue;
+        }
+        if has_glob_meta(&p.to_string_lossy()) {
+            let (_root, _synthesized_dot, rel_glob) = split_glob_path(p);
+            if let Err(err) =
+                GlobPlan::compile_with_dot_wildcards(&rel_glob, p, opts.include_ignored, "context")
+            {
+                // Only treat as an invalid glob if it is not an existing literal file/dir.
+                if std::fs::metadata(p).is_err() {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Read `--context` files, directories, glob patterns, or HTTP(S) URLs as `(source, body)` pairs.
