@@ -1,5 +1,5 @@
 use std::ffi::OsStr;
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use serde_json::{json, Value};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
 use mercury::batch;
 use mercury::bench::{self, BenchOptions};
@@ -322,7 +323,7 @@ enum Command {
         #[arg(long = "query", value_name = "TERM")]
         query: Vec<String>,
     },
-    /// Inspect resolved config paths, merged settings, and effective sources offline.
+    /// Inspect and update resolved config paths, merged settings, and effective sources offline.
     Config {
         #[command(subcommand)]
         action: Option<ConfigCommand>,
@@ -440,12 +441,42 @@ enum CacheAction {
     Path,
 }
 
-#[derive(Subcommand, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Subcommand, Clone, Debug, PartialEq, Eq)]
 enum ConfigCommand {
     /// Show merged settings, effective sources, and redacted provider config (default).
     Show,
     /// Show resolved config file paths and whether they exist.
     Path,
+    /// Get the effective value and source layer for a setting key.
+    Get {
+        /// Dot-separated setting key (e.g. history, cache.enabled, logging.content, providers.zenmux.model).
+        key: String,
+    },
+    /// Validate and set a config setting in the global, project, or explicit config file.
+    Set {
+        /// Dot-separated setting key (e.g. history, cache.enabled, concurrency, providers.zenmux.timeout_secs).
+        key: String,
+        /// Value to set (for `fallback`, pass a comma-separated list or multiple provider names).
+        #[arg(required = true, num_args = 1.., allow_hyphen_values = true)]
+        value: Vec<String>,
+        /// Write to the global config file (default when neither --project nor --config is passed).
+        #[arg(long, conflicts_with = "project")]
+        global: bool,
+        /// Write to the project `.mercury.toml` (existing ancestor `.mercury.toml` or `./.mercury.toml`).
+        #[arg(long, conflicts_with = "global")]
+        project: bool,
+    },
+    /// Remove a config setting from the global, project, or explicit config file.
+    Unset {
+        /// Dot-separated setting key to remove.
+        key: String,
+        /// Edit the global config file (default when neither --project nor --config is passed).
+        #[arg(long, conflicts_with = "project")]
+        global: bool,
+        /// Edit the project `.mercury.toml` (existing ancestor `.mercury.toml` or `./.mercury.toml`).
+        #[arg(long, conflicts_with = "global")]
+        project: bool,
+    },
 }
 
 #[derive(Args, Clone, Copy, Debug)]
@@ -827,16 +858,20 @@ struct ConfirmCandidate<'a> {
     diff: &'a str,
 }
 
-fn confirm_candidates(
+async fn confirm_candidates(
     entries: &[ConfirmCandidate<'_>],
     color: bool,
-    input: &mut impl BufRead,
+    input: &mut (impl AsyncBufRead + Unpin),
     err: &mut impl Write,
+    shutdown: &mut Option<ops::ShutdownRx>,
 ) -> Vec<bool> {
     let mut selected = vec![false; entries.len()];
     let mut approve_all = false;
     let mut line = String::new();
     for (idx, item) in entries.iter().enumerate() {
+        if shutdown.as_ref().and_then(|rx| *rx.borrow()).is_some() {
+            return vec![false; entries.len()];
+        }
         if !item.ok || !item.changed {
             continue;
         }
@@ -854,6 +889,9 @@ fn confirm_candidates(
         }
         let (added, removed) = tasks::diff_stats(item.diff);
         loop {
+            if shutdown.as_ref().and_then(|rx| *rx.borrow()).is_some() {
+                return vec![false; entries.len()];
+            }
             let _ = write!(
                 err,
                 "Apply changes to {} (+{added}/-{removed})? [y/N/a/q] ",
@@ -861,7 +899,12 @@ fn confirm_candidates(
             );
             let _ = err.flush();
             line.clear();
-            match input.read_line(&mut line) {
+            let read = tokio::select! {
+                biased;
+                _ = ops::wait_for_shutdown(shutdown) => return vec![false; entries.len()],
+                res = input.read_line(&mut line) => res,
+            };
+            match read {
                 Ok(0) | Err(_) => return selected,
                 Ok(_) => match parse_confirm_reply(&line) {
                     Some(ConfirmAction::Yes) => {
@@ -885,11 +928,12 @@ fn confirm_candidates(
     selected
 }
 
-fn confirm_file_changes(
+async fn confirm_file_changes(
     entries: &[(&Path, &FileReport)],
     color: bool,
-    input: &mut impl BufRead,
+    input: &mut (impl AsyncBufRead + Unpin),
     err: &mut impl Write,
+    shutdown: &mut Option<ops::ShutdownRx>,
 ) -> Vec<bool> {
     let candidates: Vec<ConfirmCandidate<'_>> = entries
         .iter()
@@ -900,7 +944,7 @@ fn confirm_file_changes(
             diff: &report.diff,
         })
         .collect();
-    confirm_candidates(&candidates, color, input, err)
+    confirm_candidates(&candidates, color, input, err, shutdown).await
 }
 
 const MAX_PROGRESS_LABEL_CHARS: usize = 40;
@@ -1694,6 +1738,42 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
         Command::Config {
             action: Some(ConfigCommand::Path),
         } => return run_config_path(cli.global.config.as_deref(), cli.global.json),
+        Command::Config {
+            action:
+                Some(ConfigCommand::Set {
+                    key,
+                    value,
+                    global,
+                    project,
+                }),
+        } => {
+            return run_config_set(
+                &key,
+                &value,
+                global,
+                project,
+                cli.global.config.as_deref(),
+                cli.global.json,
+            )
+            .await;
+        }
+        Command::Config {
+            action:
+                Some(ConfigCommand::Unset {
+                    key,
+                    global,
+                    project,
+                }),
+        } => {
+            return run_config_unset(
+                &key,
+                global,
+                project,
+                cli.global.config.as_deref(),
+                cli.global.json,
+            )
+            .await;
+        }
         Command::Keys {
             action: KeysAction::Path,
         } => return run_keys_path(cli.global.json),
@@ -2253,9 +2333,20 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     &opts,
                     |entries| {
                         progress.borrow_mut().finish();
-                        let stdin = std::io::stdin();
-                        let stderr = std::io::stderr();
-                        confirm_file_changes(entries, color, &mut stdin.lock(), &mut stderr.lock())
+                        let shutdown = ctx.shutdown.clone();
+                        Box::pin(async move {
+                            let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+                            let mut stderr = std::io::stderr();
+                            let mut shutdown = Some(shutdown);
+                            confirm_file_changes(
+                                entries,
+                                color,
+                                &mut stdin,
+                                &mut stderr,
+                                &mut shutdown,
+                            )
+                            .await
+                        })
                     },
                     Some(|event: ProgressEvent| {
                         progress.borrow_mut().update(&event);
@@ -2374,7 +2465,10 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
         Command::Models { query } => run_models(&ctx, &query).await,
         Command::Config { action } => match action.unwrap_or(ConfigCommand::Show) {
             ConfigCommand::Show => run_config_show(&ctx),
-            ConfigCommand::Path => unreachable!("handled before config load"),
+            ConfigCommand::Get { key } => run_config_get(&ctx, &key),
+            ConfigCommand::Path | ConfigCommand::Set { .. } | ConfigCommand::Unset { .. } => {
+                unreachable!("handled before config load")
+            }
         },
         Command::Doctor => doctor(&ctx).await,
         Command::Bench { runs } => run_bench(&ctx, runs).await,
@@ -2449,7 +2543,8 @@ async fn probe_provider_models(
     targets: Vec<(String, config::Provider)>,
     explicit_target: bool,
 ) -> Vec<(String, config::Provider, ProviderModelsStatus)> {
-    let mut client = Client::new(Vec::new(), Ledger::new(None));
+    let mut client =
+        Client::new(Vec::new(), Ledger::new(None)).with_shutdown(Some(ctx.shutdown.clone()));
     client.verbose = ctx.g.verbose;
     let probes = targets.into_iter().map(|(name, provider)| {
         let client = &client;
@@ -3063,9 +3158,10 @@ async fn run_file_jobs(
                     .map(|j| j.path.as_path())
                     .zip(report.files.iter())
                     .collect();
-                let stdin = std::io::stdin();
-                let stderr = std::io::stderr();
-                confirm_file_changes(&readonly, color, &mut stdin.lock(), &mut stderr.lock())
+                let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+                let mut stderr = std::io::stderr();
+                let mut shutdown = Some(ctx.shutdown.clone());
+                confirm_file_changes(&readonly, color, &mut stdin, &mut stderr, &mut shutdown).await
             };
             let commit_opts = base_opts.with_overrides(&ExecOverrides::default(), Some(&verify));
             let mut entries: Vec<(&Path, &mut FileReport)> = jobs
@@ -3249,6 +3345,30 @@ struct ConfigShowJson<'a> {
     report: &'a config::ConfigReport,
 }
 
+#[derive(Serialize)]
+struct ConfigGetJson<'a> {
+    ok: bool,
+    #[serde(flatten)]
+    result: &'a config::ConfigGetResult,
+}
+
+#[derive(Serialize)]
+struct ConfigSetJson {
+    ok: bool,
+    key: String,
+    value: Value,
+    path: String,
+    changed: bool,
+}
+
+#[derive(Serialize)]
+struct ConfigUnsetJson {
+    ok: bool,
+    key: String,
+    path: String,
+    changed: bool,
+}
+
 fn format_path_status(entry: &config::ConfigPathEntry) -> &'static str {
     if entry.active {
         "active"
@@ -3346,6 +3466,7 @@ fn run_config_show(ctx: &Ctx) -> Result<u8> {
             src("require_clean_git")
         );
         println!("undo:          {}  [{}]", report.undo, src("undo"));
+        println!("history:       {}  [{}]", report.history, src("history"));
         let log_src = |k: &str| {
             report
                 .logging
@@ -3374,6 +3495,30 @@ fn run_config_show(ctx: &Ctx) -> Result<u8> {
             "  max_chars:   {}  [{}]",
             report.logging.max_chars,
             log_src("max_chars")
+        );
+        let cache_src = |k: &str| {
+            report
+                .cache
+                .field_sources
+                .get(k)
+                .copied()
+                .unwrap_or(config::ConfigSource::Preset)
+        };
+        println!("\ncache:");
+        println!(
+            "  enabled:     {}  [{}]",
+            report.cache.enabled,
+            cache_src("enabled")
+        );
+        println!(
+            "  dir:         {}  [{}]",
+            report.cache.dir.as_deref().unwrap_or("(unavailable)"),
+            cache_src("dir")
+        );
+        println!(
+            "  ttl_secs:    {}  [{}]",
+            report.cache.ttl_secs,
+            cache_src("ttl_secs")
         );
         if report.instructions.configured {
             let source_tag = report
@@ -3466,6 +3611,121 @@ fn run_config_show(ctx: &Ctx) -> Result<u8> {
                 println!("    profiles: {}", profiles.join(", "));
             }
         }
+    }
+    Ok(exit::OK)
+}
+
+fn run_config_get(ctx: &Ctx, raw_key: &str) -> Result<u8> {
+    let key = config::ConfigKey::parse(raw_key)?;
+    let cwd = std::env::current_dir().ok();
+    let result = ctx
+        .cfg
+        .get_setting(&key, ctx.g.config.as_deref(), cwd.as_deref())?;
+    if ctx.g.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ConfigGetJson {
+                ok: true,
+                result: &result,
+            })?
+        );
+    } else if let Some(source) = result.source {
+        println!("{}  [{source}]", result.display_value());
+    } else {
+        println!("{}", result.display_value());
+    }
+    Ok(exit::OK)
+}
+
+async fn run_config_set(
+    raw_key: &str,
+    raw_values: &[String],
+    global: bool,
+    project: bool,
+    explicit: Option<&Path>,
+    json_out: bool,
+) -> Result<u8> {
+    let key = config::ConfigKey::parse(raw_key)?;
+    let value = config::ConfigValue::parse_for_key(&key, raw_values)?;
+    let cwd = std::env::current_dir().ok();
+    let target = config::resolve_edit_target(explicit, global, project, cwd.as_deref())?;
+    let existing = match tokio::fs::read_to_string(&target).await {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(e).with_context(|| format!("reading config file {}", target.display()));
+        }
+    };
+    let rendered = config::apply_config_set(&existing, &key, &value)?;
+    let changed = rendered != existing || !target.exists();
+    if changed {
+        ops::write_atomic(&target, &rendered).await?;
+    }
+    let path_str = target.display().to_string();
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ConfigSetJson {
+                ok: true,
+                key: key.canonical(),
+                value: value.to_redacted_json(&key),
+                path: path_str,
+                changed,
+            })?
+        );
+    } else {
+        println!(
+            "Set {} = {} in {}",
+            key.canonical(),
+            value.display_redacted(&key),
+            path_str
+        );
+    }
+    Ok(exit::OK)
+}
+
+async fn run_config_unset(
+    raw_key: &str,
+    global: bool,
+    project: bool,
+    explicit: Option<&Path>,
+    json_out: bool,
+) -> Result<u8> {
+    let key = config::ConfigKey::parse(raw_key)?;
+    let cwd = std::env::current_dir().ok();
+    let target = config::resolve_edit_target(explicit, global, project, cwd.as_deref())?;
+    let (existing, existed) = match tokio::fs::read_to_string(&target).await {
+        Ok(content) => (content, true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), false),
+        Err(e) => {
+            return Err(e).with_context(|| format!("reading config file {}", target.display()));
+        }
+    };
+    let (rendered, changed) = if existed {
+        config::apply_config_unset(&existing, &key)?
+    } else {
+        // Still validate that the key is writable (e.g. reject nested provider tables).
+        let _ = config::apply_config_unset("", &key)?;
+        (String::new(), false)
+    };
+    if changed {
+        ops::write_atomic(&target, &rendered).await?;
+    }
+    let path_str = target.display().to_string();
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ConfigUnsetJson {
+                ok: true,
+                key: key.canonical(),
+                path: path_str,
+                changed,
+            })?
+        );
+    } else if changed {
+        println!("Unset {} in {}", key.canonical(), path_str);
+    } else {
+        println!("{} is not set in {}", key.canonical(), path_str);
     }
     Ok(exit::OK)
 }
@@ -3614,6 +3874,7 @@ async fn run_bench(ctx: &Ctx, runs: u32) -> Result<u8> {
         runs,
         verbose: ctx.g.verbose,
         concurrency: ctx.concurrency(),
+        shutdown: Some(ctx.shutdown.clone()),
     };
     let report = bench::run_bench(&ctx.cfg, &opts).await?;
     let (probed, passed, completed) = bench::summarize(&report.providers);
@@ -6178,8 +6439,8 @@ mod tests {
         assert_eq!(parse_confirm_reply("maybe"), None);
     }
 
-    #[test]
-    fn confirm_file_changes_handles_yes_no_enter_all_quit_eof_retry_and_skips() {
+    #[tokio::test]
+    async fn confirm_file_changes_handles_yes_no_enter_all_quit_eof_retry_and_skips() {
         let diff = "--- a.rs\n+++ a.rs\n@@ -1 +1 @@\n-old\n+new\n";
         let entries = [
             ConfirmCandidate {
@@ -6221,9 +6482,9 @@ mod tests {
         ];
 
         // Invalid input retries, Enter skips b.rs, `a` approves c.rs and d.rs without prompting d.rs.
-        let mut input = std::io::Cursor::new("x\ny\n\na\n");
+        let mut input = std::io::Cursor::new(b"x\ny\n\na\n".as_slice());
         let mut err = Vec::new();
-        let selected = confirm_candidates(&entries, false, &mut input, &mut err);
+        let selected = confirm_candidates(&entries, false, &mut input, &mut err, &mut None).await;
         assert_eq!(selected, vec![true, false, false, false, true, true]);
         let prompt_out = String::from_utf8(err).unwrap();
         assert!(prompt_out.contains("Apply changes to a.rs (+1/-1)? [y/N/a/q] "));
@@ -6235,19 +6496,69 @@ mod tests {
         assert!(!prompt_out.contains("failed.rs"));
 
         // `q` stops prompting remaining files.
-        let mut input = std::io::Cursor::new("y\nq\n");
+        let mut input = std::io::Cursor::new(b"y\nq\n".as_slice());
         let mut err = Vec::new();
-        let selected = confirm_candidates(&entries, true, &mut input, &mut err);
+        let selected = confirm_candidates(&entries, true, &mut input, &mut err, &mut None).await;
         assert_eq!(selected, vec![true, false, false, false, false, false]);
         let colored_out = String::from_utf8(err).unwrap();
         assert!(colored_out.contains("\x1b["));
         assert!(!colored_out.contains("Apply changes to c.rs"));
 
         // EOF immediately leaves remaining files unselected.
-        let mut input = std::io::Cursor::new("");
+        let mut input = std::io::Cursor::new(b"".as_slice());
         let mut err = Vec::new();
-        let selected = confirm_candidates(&entries, false, &mut input, &mut err);
+        let selected = confirm_candidates(&entries, false, &mut input, &mut err, &mut None).await;
         assert_eq!(selected, vec![false; 6]);
+    }
+
+    #[tokio::test]
+    async fn confirm_candidates_returns_all_false_on_shutdown() {
+        use tokio::io::AsyncWriteExt;
+
+        let diff = "--- a.rs\n+++ a.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        let entries = [
+            ConfirmCandidate {
+                path: "a.rs",
+                ok: true,
+                changed: true,
+                diff,
+            },
+            ConfirmCandidate {
+                path: "b.rs",
+                ok: true,
+                changed: true,
+                diff,
+            },
+        ];
+
+        // Approve file 1, then fire SIGINT while blocked on file 2: all selections must be false.
+        let (mut writer_end, reader_end) = tokio::io::duplex(64);
+        writer_end.write_all(b"y\n").await.unwrap();
+        let mut input = tokio::io::BufReader::new(reader_end);
+        let mut err = Vec::new();
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tx.send(Some(exit::SIGINT));
+        });
+        let started = std::time::Instant::now();
+        let selected =
+            confirm_candidates(&entries, false, &mut input, &mut err, &mut Some(rx)).await;
+        assert_eq!(selected, vec![false, false]);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let prompt_out = String::from_utf8(err).unwrap();
+        assert!(prompt_out.contains("Apply changes to a.rs"));
+        assert!(prompt_out.contains("Apply changes to b.rs"));
+
+        // Pre-signaled shutdown returns all false immediately without prompting.
+        let (_writer2, reader2) = tokio::io::duplex(64);
+        let mut input2 = tokio::io::BufReader::new(reader2);
+        let mut err2 = Vec::new();
+        let (_tx2, rx2) = tokio::sync::watch::channel(Some(exit::SIGTERM));
+        let selected2 =
+            confirm_candidates(&entries, false, &mut input2, &mut err2, &mut Some(rx2)).await;
+        assert_eq!(selected2, vec![false, false]);
+        assert!(err2.is_empty());
     }
 
     #[test]

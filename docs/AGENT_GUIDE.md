@@ -53,9 +53,12 @@ mercury init                         # interactive wizard in a TTY, or static ./
 mercury init --mcp codex --dry-run   # or claude / cursor / vscode / windsurf / gemini / zed (add --global where supported)
 mercury providers                                 # or `mercury providers --verbose` (-v) for extra/profile params, `--models` for live model summaries
 mercury models                                    # query GET {base_url}/models across ready providers (-p/--provider, repeatable -q/--query, --json)
-mercury config                                                     # merged settings, [logging], instructions (-v for full text), sources, and redacted providers (default: show)
+mercury config                                                     # merged settings (including history), [logging], [cache], instructions (-v for full text), sources, and redacted providers (default: show)
 mercury config show --json
 mercury config path --json
+mercury config get cache.enabled --json                            # read an effective setting value and source layer
+mercury config set history true --json                             # validate and update a setting atomically (--global, --project, or --config)
+mercury config unset --project max_cost_usd --json                 # remove a setting from the target file and clean up empty tables
 mercury doctor
 mercury keys list --json
 mercury logs --stats --since 24h

@@ -103,8 +103,11 @@ mercury providers --verbose
 mercury providers --models                                         # append live model summaries for ready providers (warns if configured model is absent; exits 0 ok / 4 partial / 1 all failed or unready; default `providers` stays offline)
 mercury models                                                     # list live models from GET {base_url}/models across ready providers (-p/--provider, repeatable -q/--query substring filter, --json with structured ErrorInfo fields on error rows)
 mercury models -p local -q llama                                   # filter models on one provider by case-insensitive substring
-mercury config                                                     # show merged settings, [logging], instructions (-v for full text), sources, and redacted provider config (alias: mercury config show)
+mercury config                                                     # show merged settings (including history), [logging], [cache], instructions (-v for full text), sources, and redacted provider config (alias: mercury config show)
 mercury config path                                                # show resolved global/project/explicit config file paths offline
+mercury config get cache.enabled                                   # read an effective setting value and source layer (supports --json)
+mercury config set cache.enabled true                              # validate and update a setting atomically while preserving comments (--global, --project, or --config; supports --json)
+mercury config unset --project max_cost_usd                        # remove a setting from the target config file and clean up empty tables (--global, --project, or --config; supports --json)
 mercury bench --runs 3                                             # probe latency, throughput, cost, and quality
 mercury logs -n 10                                                 # inspect recent JSONL request logs (--since 24h, --status ok|error, --source cli|mcp, --query TEXT, -r/--response, -x/--extract, --stats, --json, path, clear)
 mercury keys set zenmux                                            # save an API key in 0o600 ~/.config/mercury/keys.json (hidden prompt or piped stdin; also list, remove, path)
