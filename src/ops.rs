@@ -51,7 +51,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-pub(crate) fn normalize_target_path(path: &Path) -> PathBuf {
+pub fn normalize_target_path(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
@@ -200,7 +200,7 @@ pub const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 600;
 /// Hard upper bound for CLI `--verify-retries`.
 pub const MAX_VERIFY_RETRIES: u32 = 5;
 
-/// Per-call sampling, token, and profile overrides shared across batch and MCP.
+/// Per-call sampling, routing, budget, token, and profile overrides shared across batch and MCP.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ExecOverrides {
     #[serde(default)]
@@ -209,10 +209,23 @@ pub struct ExecOverrides {
     pub temperature: Option<f32>,
     #[serde(default)]
     pub profile: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub max_cost: Option<f64>,
 }
 
 impl ExecOverrides {
-    pub const KEYS: &'static [&'static str] = &["max_tokens", "temperature", "profile"];
+    pub const KEYS: &'static [&'static str] = &[
+        "max_tokens",
+        "temperature",
+        "profile",
+        "provider",
+        "model",
+        "max_cost",
+    ];
 }
 
 /// Per-call write and verification settings shared across CLI and MCP.
@@ -393,6 +406,14 @@ pub struct FileReport {
 }
 
 impl FileReport {
+    pub fn failed(
+        path: &Path,
+        err: impl std::fmt::Display,
+        info: Option<crate::ErrorInfo>,
+    ) -> Self {
+        failed(path, err, info)
+    }
+
     pub(crate) fn original(&self) -> Option<&str> {
         self.original.as_deref()
     }
@@ -443,6 +464,8 @@ pub struct RunReport {
     pub error: Option<String>,
     pub usage: Usage,
     pub wall_ms: u64,
+    #[serde(skip)]
+    pub undo_saved: bool,
 }
 
 /// Placeholder confirm callback type for calls that pass no repair confirm.
@@ -455,6 +478,7 @@ pub struct PostWriteOutcome {
     pub verify: Option<VerifyReport>,
     pub commit: Option<crate::undo::CommitReport>,
     pub commit_error: Option<String>,
+    pub undo_saved: bool,
 }
 
 impl RunReport {
@@ -1631,19 +1655,23 @@ pub async fn commit_selected_writes(
 async fn save_undo_snapshot_entries(
     command: &str,
     snapshot_entries: Vec<crate::undo::UndoFileEntry>,
-) {
+) -> bool {
     if snapshot_entries.is_empty() {
-        return;
+        return false;
     }
     if let (Some(undo_dir), Ok(cwd)) = (crate::config::default_undo_dir(), std::env::current_dir())
     {
         let workspace_root = crate::undo::resolve_workspace_root(&cwd);
-        if let Err(err) =
-            crate::undo::save_snapshot(&undo_dir, &workspace_root, command, snapshot_entries).await
+        match crate::undo::save_snapshot(&undo_dir, &workspace_root, command, snapshot_entries)
+            .await
         {
-            eprintln!("mercury: warning: failed to save undo snapshot: {err:#}");
+            Ok(_) => return true,
+            Err(err) => {
+                eprintln!("mercury: warning: failed to save undo snapshot: {err:#}");
+            }
         }
     }
+    false
 }
 
 /// Record a single-file undo snapshot (e.g. for `mercury gen --output`).
@@ -1652,26 +1680,26 @@ pub async fn save_single_file_undo_snapshot(
     path: &Path,
     original: Option<String>,
     new_content: &str,
-) {
+) -> bool {
     let entry = crate::undo::UndoFileEntry {
         path: normalize_target_path(path),
         original,
         post_write_hash: crate::undo::content_hash(new_content.as_bytes()),
     };
-    save_undo_snapshot_entries(command, vec![entry]).await;
+    save_undo_snapshot_entries(command, vec![entry]).await
 }
 
 async fn save_undo_snapshot_if_enabled(
     entries: &[(&Path, &FileReport)],
     opts: &RunOptions,
     verify_report: Option<&VerifyReport>,
-) {
+) -> bool {
     let Some(command) = opts.undo_command.as_deref() else {
-        return;
+        return false;
     };
     let verify_passed = verify_report.is_none_or(|v| v.passed);
     if !verify_passed {
-        return;
+        return false;
     }
     let mut seen_paths: HashSet<PathBuf> = HashSet::new();
     let mut snapshot_entries: Vec<crate::undo::UndoFileEntry> = Vec::new();
@@ -1693,7 +1721,7 @@ async fn save_undo_snapshot_if_enabled(
             post_write_hash: crate::undo::content_hash(new_content.as_bytes()),
         });
     }
-    save_undo_snapshot_entries(command, snapshot_entries).await;
+    save_undo_snapshot_entries(command, snapshot_entries).await
 }
 
 async fn auto_commit_if_enabled(
@@ -2233,7 +2261,7 @@ where
     verify_report.stop_reason = stop_reason;
     verify_report.repair_errors = repair_errors;
 
-    if !verify_report.passed {
+    let undo_saved = if !verify_report.passed {
         let rollback_items: Vec<(&Path, &str)> = touched
             .iter()
             .filter_map(|&idx| {
@@ -2260,23 +2288,28 @@ where
                 }
             }
         }
+        false
     } else {
         let snapshot_entries: Vec<(&Path, &FileReport)> =
             targets.iter().map(|t| (t.path, &*t.report)).collect();
-        save_undo_snapshot_if_enabled(&snapshot_entries, opts, Some(&verify_report)).await;
+        let saved =
+            save_undo_snapshot_if_enabled(&snapshot_entries, opts, Some(&verify_report)).await;
         match auto_commit_if_enabled(&snapshot_entries, opts, Some(&verify_report)).await {
             Ok(c) => commit = c,
             Err(e) => commit_error = Some(format!("{e:#}")),
         }
-    }
+        saved
+    };
 
     PostWriteOutcome {
         verify: Some(verify_report),
         commit,
         commit_error,
+        undo_saved,
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn commit_staged_writes_with<F>(
     entries: &mut [(&Path, &mut FileReport)],
     opts: &RunOptions,
@@ -2370,7 +2403,8 @@ where
 
     let snapshot_entries: Vec<(&Path, &FileReport)> =
         entries.iter().map(|(p, r)| (*p, &**r)).collect();
-    save_undo_snapshot_if_enabled(&snapshot_entries, opts, verify_report.as_ref()).await;
+    let undo_saved =
+        save_undo_snapshot_if_enabled(&snapshot_entries, opts, verify_report.as_ref()).await;
     let (commit, commit_error) =
         match auto_commit_if_enabled(&snapshot_entries, opts, verify_report.as_ref()).await {
             Ok(c) => (c, None),
@@ -2381,6 +2415,7 @@ where
         verify: verify_report,
         commit,
         commit_error,
+        undo_saved,
     }
 }
 
@@ -2422,6 +2457,7 @@ pub async fn run_in_memory_job(
         error: None,
         usage,
         wall_ms: started.elapsed().as_millis() as u64,
+        undo_saved: false,
     }
 }
 
@@ -2462,6 +2498,7 @@ impl PreparedJobs {
             error: None,
             usage: self.usage,
             wall_ms: self.started.elapsed().as_millis() as u64,
+            undo_saved: false,
         }
     }
 }
@@ -2667,6 +2704,7 @@ where
         error: post.commit_error,
         usage: prepared.usage,
         wall_ms: prepared.started.elapsed().as_millis() as u64,
+        undo_saved: post.undo_saved,
     }
 }
 
@@ -2714,7 +2752,7 @@ const MAX_CONTEXT_BYTES: usize = 512 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 const MARKER_SCAN_CHUNK_BYTES: usize = 64 * 1024;
 
-fn has_glob_meta(s: &str) -> bool {
+pub(crate) fn has_glob_meta(s: &str) -> bool {
     s.chars().any(|c| matches!(c, '*' | '?' | '['))
 }
 
@@ -2731,7 +2769,7 @@ fn is_valid_utf8_prefix(buf: &[u8], may_be_truncated: bool) -> bool {
 }
 
 /// Split a glob path into `(walk_root, synthesized_dot, relative_glob)`.
-fn split_glob_path(pattern: &Path) -> (PathBuf, bool, String) {
+pub(crate) fn split_glob_path(pattern: &Path) -> (PathBuf, bool, String) {
     let mut root = PathBuf::new();
     let mut parts = Vec::new();
     for comp in pattern.components() {
@@ -2985,7 +3023,7 @@ fn compile_segment_regex(
     })
 }
 
-struct GlobPlan {
+pub(crate) struct GlobPlan {
     regex: regex_lite::Regex,
     allow_hidden: bool,
     allow_dot_wildcards: bool,
@@ -3001,7 +3039,11 @@ impl GlobPlan {
         Self::compile_with_dot_wildcards(rel_glob, raw_pattern, false, "context")
     }
 
-    fn compile_with_dot_wildcards(
+    pub(crate) fn allow_hidden(&self) -> bool {
+        self.allow_hidden
+    }
+
+    pub(crate) fn compile_with_dot_wildcards(
         rel_glob: &str,
         raw_pattern: &Path,
         allow_dot_wildcards: bool,
@@ -3081,7 +3123,7 @@ enum ZeroMatchReason {
     Hidden,
 }
 
-fn build_context_walker(
+pub(crate) fn build_context_walker(
     root: &Path,
     plan: Option<&GlobPlan>,
     allow_hidden: bool,
@@ -3167,7 +3209,7 @@ pub(crate) fn open_and_sniff_text_prefix(path: &Path) -> TextPrefixOutcome {
     TextPrefixOutcome::Text { file, buf }
 }
 
-fn match_walk_entry(
+pub(crate) fn match_walk_entry(
     entry: &ignore::DirEntry,
     root: &Path,
     plan: Option<&GlobPlan>,
@@ -6707,6 +6749,7 @@ mod order_tests {
             max_tokens: Some(128),
             temperature: Some(0.8),
             profile: Some("fast".into()),
+            ..Default::default()
         };
         let verify_default_timeout = VerifyOptions {
             write: false,
