@@ -259,7 +259,7 @@ pub async fn read_secret_from_stdin(
     validate_secret_input(&raw)
 }
 
-fn validate_secret_input(raw: &str) -> Result<String> {
+pub(crate) fn validate_secret_input(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(UsageError::new("API key cannot be empty").into());
@@ -302,7 +302,10 @@ impl Drop for EchoGuard {
 }
 
 #[cfg(unix)]
-async fn read_secret_tty(key_name: &str, mut shutdown: Option<ops::ShutdownRx>) -> Result<String> {
+pub(crate) async fn read_secret_tty(
+    key_name: &str,
+    mut shutdown: Option<ops::ShutdownRx>,
+) -> Result<String> {
     if let Some(sig) = ops::shutdown_signal(shutdown.as_ref()) {
         bail!("interrupted by {}", ops::signal_label(sig));
     }
@@ -347,7 +350,10 @@ async fn read_secret_tty(key_name: &str, mut shutdown: Option<ops::ShutdownRx>) 
 }
 
 #[cfg(not(unix))]
-async fn read_secret_tty(key_name: &str, mut shutdown: Option<ops::ShutdownRx>) -> Result<String> {
+pub(crate) async fn read_secret_tty(
+    key_name: &str,
+    mut shutdown: Option<ops::ShutdownRx>,
+) -> Result<String> {
     if let Some(sig) = ops::shutdown_signal(shutdown.as_ref()) {
         bail!("interrupted by {}", ops::signal_label(sig));
     }
