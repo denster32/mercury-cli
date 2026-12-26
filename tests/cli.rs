@@ -23809,6 +23809,197 @@ api_key_env = "TEST_STUB_API_KEY"
             .mode()
             & 0o777;
         assert_eq!(index_mode, 0o600);
+        let lock_mode = std::fs::metadata(conv_dir.join(".lock"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(lock_mode, 0o600);
+    }
+}
+
+#[test]
+fn gen_conversation_store_redacts_custom_and_bearer_header_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let api_key = "sk-test-api-key-111122223333";
+    let gw_secret = "gw-custom-secret-444455556666";
+    let bearer_tok = "proxy-bearer-tok-777788889999";
+    let stub = Stub::start(move |_, _| {
+        (
+            200,
+            reply(&format!(
+                "Assistant echoed {api_key}, {gw_secret}, and {bearer_tok}"
+            )),
+        )
+    });
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"history = true
+default = "stub"
+fallback = ["stub"]
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+api_key_env = "TEST_STUB_API_KEY"
+[providers.stub.headers]
+X-Gateway-Token = "{gw_secret}"
+X-Proxy-Authorization = "Bearer {bearer_tok}"
+"#,
+            stub.url
+        ),
+    );
+    let conv_dir = dir.path().join(".mercury-test-conversations");
+
+    let out = mercury(dir.path(), &cfg)
+        .env("TEST_STUB_API_KEY", api_key)
+        .args([
+            "--json",
+            "gen",
+            "--system",
+            &format!("System with {gw_secret} and Bearer {bearer_tok}"),
+            &format!("User with {gw_secret} and {bearer_tok} and {api_key}"),
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let cid = serde_json::from_slice::<Value>(&out.stdout).unwrap()["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let conv_file = conv_dir.join(format!("{cid}.jsonl"));
+
+    let raw = std::fs::read_to_string(&conv_file).unwrap();
+    for secret in [api_key, gw_secret, bearer_tok] {
+        assert!(
+            !raw.contains(secret),
+            "conversation file must not persist secret {secret}: {raw}"
+        );
+    }
+    let entry: Value = serde_json::from_str(raw.trim()).unwrap();
+    for field in ["system", "user", "assistant"] {
+        let text = entry[field].as_str().unwrap_or_default();
+        assert!(
+            text.contains("[REDACTED]"),
+            "{field} field should contain [REDACTED]: {text}"
+        );
+        for secret in [api_key, gw_secret, bearer_tok] {
+            assert!(
+                !text.contains(secret),
+                "{field} field leaked secret {secret}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn gen_parallel_processes_preserve_all_turns_and_cid_lookups() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|body, _| {
+        let user_msg = body["messages"]
+            .as_array()
+            .and_then(|arr| arr.last())
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("ok");
+        (200, reply(&format!("reply-for-{user_msg}")))
+    });
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"history = true
+default = "stub"
+fallback = ["stub"]
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+"#,
+            stub.url
+        ),
+    );
+    let conv_dir = dir.path().join(".mercury-test-conversations");
+    let worker_count = 12usize;
+
+    let mut handles = Vec::with_capacity(worker_count);
+    for i in 0..worker_count {
+        let work_dir = dir.path().to_path_buf();
+        let cfg_path = cfg.clone();
+        handles.push(std::thread::spawn(move || {
+            let out = mercury(&work_dir, &cfg_path)
+                .args(["--json", "gen", &format!("worker-prompt-{i}")])
+                .assert()
+                .success()
+                .get_output()
+                .clone();
+            let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+            parsed["conversation_id"]
+                .as_str()
+                .expect("conversation_id present")
+                .to_string()
+        }));
+    }
+
+    let cids: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(cids.len(), worker_count);
+
+    let index_raw = std::fs::read_to_string(conv_dir.join("index.json")).unwrap();
+    let index: Value = serde_json::from_str(&index_raw).unwrap();
+    let order = index["order"]
+        .as_array()
+        .expect("order array in index.json");
+    assert_eq!(
+        order.len(),
+        worker_count,
+        "all {worker_count} parallel turns must persist in index.json: {index_raw}"
+    );
+    for cid in &cids {
+        assert!(
+            order.iter().any(|v| v.as_str() == Some(cid.as_str())),
+            "index.json missing conversation id {cid}: {index_raw}"
+        );
+        let conv_file = conv_dir.join(format!("{cid}.jsonl"));
+        let raw = std::fs::read_to_string(&conv_file).unwrap();
+        assert_eq!(raw.lines().filter(|l| !l.trim().is_empty()).count(), 1);
+    }
+
+    // Every returned conversation_id must resolve cleanly in a follow-up --cid call.
+    for cid in &cids {
+        let out = mercury(dir.path(), &cfg)
+            .args(["--json", "gen", "--cid", cid, "follow-up"])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["conversation_id"], cid.as_str());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = std::fs::metadata(&conv_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let index_mode = std::fs::metadata(conv_dir.join("index.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(index_mode, 0o600);
+        let lock_mode = std::fs::metadata(conv_dir.join(".lock"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(lock_mode, 0o600);
+        for cid in &cids {
+            let file_mode = std::fs::metadata(conv_dir.join(format!("{cid}.jsonl")))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600);
+        }
     }
 }
 
