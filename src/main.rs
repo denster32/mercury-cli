@@ -671,10 +671,12 @@ fn fmt_cost(c: Option<f64>) -> String {
         .unwrap_or_else(|| "cost n/a".into())
 }
 
-fn write_verify_status(verify: Option<&VerifyReport>, stderr: &mut impl Write) {
+fn write_verify_status(verify: Option<&VerifyReport>, quiet: bool, stderr: &mut impl Write) {
     if let Some(v) = verify {
         if v.passed {
-            let _ = writeln!(stderr, "mercury: verify passed: {}", v.command);
+            if !quiet {
+                let _ = writeln!(stderr, "mercury: verify passed: {}", v.command);
+            }
         } else if v.revert_errors.is_empty() {
             let _ = writeln!(
                 stderr,
@@ -702,8 +704,8 @@ fn write_verify_status(verify: Option<&VerifyReport>, stderr: &mut impl Write) {
     }
 }
 
-fn print_verify_status(verify: Option<&VerifyReport>) {
-    write_verify_status(verify, &mut std::io::stderr());
+fn print_verify_status(verify: Option<&VerifyReport>, quiet: bool) {
+    write_verify_status(verify, quiet, &mut std::io::stderr());
 }
 
 async fn write_failed_out(
@@ -736,8 +738,12 @@ fn classify_exit(
     any_ok: bool,
     any_truncated: bool,
 ) -> u8 {
-    if verify.is_some_and(|v| !v.passed) {
-        exit::VERIFY_FAILED
+    if let Some(v) = verify.filter(|v| !v.passed) {
+        if v.revert_errors.is_empty() {
+            exit::VERIFY_FAILED
+        } else {
+            exit::ERROR
+        }
     } else if all_ok {
         exit::OK
     } else if any_ok || any_truncated {
@@ -1040,20 +1046,20 @@ fn print_report_with_json_mode(
                         print!("{}", f.diff);
                     }
                 } else {
-                    eprintln!("mercury: no change to {}", f.path);
+                    ctx.stats(&format!("no change to {}", f.path));
                 }
             } else if f.reverted {
-                eprintln!("mercury: reverted {}", f.path);
+                ctx.stats(&format!("reverted {}", f.path));
             } else if f.written {
                 let (added, removed) = tasks::diff_stats(&f.diff);
-                eprintln!("mercury: wrote {} +{added}/-{removed}", f.path);
+                ctx.stats(&format!("wrote {} +{added}/-{removed}", f.path));
             } else if !f.changed {
-                eprintln!("mercury: no change to {}", f.path);
+                ctx.stats(&format!("no change to {}", f.path));
             } else {
-                eprintln!("mercury: skipped {}", f.path);
+                ctx.stats(&format!("skipped {}", f.path));
             }
         }
-        print_verify_status(report.verify.as_ref());
+        print_verify_status(report.verify.as_ref(), ctx.g.quiet);
     }
     if report.dry_run {
         if let Some(p) = report.files.iter().find_map(|f| f.dry_run.as_ref()) {
@@ -1102,90 +1108,201 @@ fn print_report_with_json_mode(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CommandCapabilities {
     name: &'static str,
-    dry_run: bool,
+    provider: bool,
+    model: bool,
+    config: bool,
     json: bool,
+    quiet: bool,
+    verbose: bool,
+    max_cost: bool,
+    concurrency: bool,
+    temperature: bool,
+    extra: bool,
+    profile: bool,
+    color: bool,
+    dry_run: bool,
+    no_log: bool,
+    no_progress: bool,
+    cache: bool,
+    no_cache: bool,
 }
+
+impl CommandCapabilities {
+    const NONE: Self = Self {
+        name: "",
+        provider: false,
+        model: false,
+        config: true,
+        json: false,
+        quiet: false,
+        verbose: false,
+        max_cost: false,
+        concurrency: false,
+        temperature: false,
+        extra: false,
+        profile: false,
+        color: false,
+        dry_run: false,
+        no_log: false,
+        no_progress: false,
+        cache: false,
+        no_cache: false,
+    };
+
+    const ALL: Self = Self {
+        name: "",
+        provider: true,
+        model: true,
+        config: true,
+        json: true,
+        quiet: true,
+        verbose: true,
+        max_cost: true,
+        concurrency: true,
+        temperature: true,
+        extra: true,
+        profile: true,
+        color: true,
+        dry_run: true,
+        no_log: true,
+        no_progress: true,
+        cache: true,
+        no_cache: true,
+    };
+}
+
+type FlagCapFn = fn(&CommandCapabilities) -> bool;
+
+const GLOBAL_FLAGS: &[(&str, &str, FlagCapFn)] = &[
+    ("provider", "--provider", |c| c.provider),
+    ("model", "--model", |c| c.model),
+    ("config", "--config", |c| c.config),
+    ("json", "--json", |c| c.json),
+    ("quiet", "--quiet", |c| c.quiet),
+    ("verbose", "--verbose", |c| c.verbose),
+    ("max_cost", "--max-cost", |c| c.max_cost),
+    ("concurrency", "--concurrency", |c| c.concurrency),
+    ("temperature", "--temperature", |c| c.temperature),
+    ("extra", "--extra", |c| c.extra),
+    ("profile", "--profile", |c| c.profile),
+    ("color", "--color", |c| c.color),
+    ("dry_run", "--dry-run", |c| c.dry_run),
+    ("no_log", "--no-log", |c| c.no_log),
+    ("no_progress", "--no-progress", |c| c.no_progress),
+    ("cache", "--cache", |c| c.cache),
+    ("no_cache", "--no-cache", |c| c.no_cache),
+];
 
 const COMMAND_CAPABILITIES: &[CommandCapabilities] = &[
     CommandCapabilities {
         name: "gen",
-        dry_run: true,
-        json: true,
+        concurrency: false,
+        color: false,
+        no_progress: false,
+        ..CommandCapabilities::ALL
     },
     CommandCapabilities {
         name: "edit",
-        dry_run: true,
-        json: true,
+        ..CommandCapabilities::ALL
     },
     CommandCapabilities {
         name: "fill",
-        dry_run: true,
-        json: true,
+        ..CommandCapabilities::ALL
     },
     CommandCapabilities {
         name: "batch",
-        dry_run: true,
-        json: true,
+        color: false,
+        ..CommandCapabilities::ALL
     },
     CommandCapabilities {
         name: "mcp",
-        dry_run: true,
         json: false,
+        color: false,
+        no_progress: false,
+        ..CommandCapabilities::ALL
     },
     CommandCapabilities {
         name: "doctor",
+        max_cost: false,
+        temperature: false,
+        color: false,
         dry_run: false,
-        json: true,
+        no_log: false,
+        no_progress: false,
+        cache: false,
+        no_cache: false,
+        ..CommandCapabilities::ALL
     },
     CommandCapabilities {
         name: "bench",
+        color: false,
         dry_run: false,
-        json: true,
+        no_log: false,
+        no_progress: false,
+        cache: false,
+        no_cache: false,
+        ..CommandCapabilities::ALL
     },
     CommandCapabilities {
         name: "providers",
-        dry_run: false,
+        provider: true,
         json: true,
+        verbose: true,
+        ..CommandCapabilities::NONE
     },
     CommandCapabilities {
         name: "models",
-        dry_run: false,
+        provider: true,
+        model: true,
         json: true,
+        verbose: true,
+        ..CommandCapabilities::NONE
     },
     CommandCapabilities {
         name: "config",
-        dry_run: false,
         json: true,
+        verbose: true,
+        ..CommandCapabilities::NONE
     },
     CommandCapabilities {
         name: "init",
-        dry_run: true,
         json: true,
+        quiet: true,
+        color: true,
+        dry_run: true,
+        ..CommandCapabilities::NONE
     },
     CommandCapabilities {
         name: "logs",
-        dry_run: false,
+        provider: true,
+        model: true,
         json: true,
+        quiet: true,
+        no_log: true,
+        ..CommandCapabilities::NONE
     },
     CommandCapabilities {
         name: "keys",
-        dry_run: false,
         json: true,
+        ..CommandCapabilities::NONE
     },
     CommandCapabilities {
         name: "cache",
-        dry_run: false,
         json: true,
+        cache: true,
+        no_cache: true,
+        ..CommandCapabilities::NONE
     },
     CommandCapabilities {
         name: "undo",
-        dry_run: true,
         json: true,
+        concurrency: true,
+        dry_run: true,
+        ..CommandCapabilities::NONE
     },
     CommandCapabilities {
         name: "completions",
-        dry_run: false,
-        json: false,
+        ..CommandCapabilities::NONE
     },
 ];
 
@@ -1242,72 +1359,71 @@ fn add_arg_recursive(mut cmd: clap::Command, arg: &clap::Arg) -> clap::Command {
     cmd
 }
 
-/// Give `models` the `-q` short flag for `--query` while keeping `--quiet` available
-/// on `models` (and `-q`/`--quiet` available before the subcommand and on all other commands).
+/// Give `models` the `-q` short flag for `--query` while keeping `--quiet` parseable
+/// long-only on `models` (and `-q`/`--quiet` available before the subcommand and on all other commands).
 fn configure_models_short_query(cmd: clap::Command) -> clap::Command {
-    let quiet_long_only = cmd
-        .get_arguments()
-        .find(|a| a.get_id() == "quiet")
-        .expect("global --quiet arg must exist")
-        .clone()
-        .short(None);
     cmd.mut_subcommand("models", |sub| {
-        sub.arg(quiet_long_only).mut_arg("query", |a| a.short('q'))
+        sub.mut_arg("quiet", |a| a.short(None))
+            .mut_arg("query", |a| a.short('q'))
     })
 }
 
 fn cli_command() -> clap::Command {
-    let mut cmd = configure_models_short_query(Cli::command());
-    let hidden_dry_run = cmd
-        .get_arguments()
-        .find(|a| a.get_id() == "dry_run")
-        .expect("global --dry-run arg must exist")
-        .clone()
-        .hide(true);
-    let hidden_json = cmd
-        .get_arguments()
-        .find(|a| a.get_id() == "json")
-        .expect("global --json arg must exist")
-        .clone()
-        .hide(true);
+    let mut cmd = Cli::command();
+    let hidden_args: Vec<(FlagCapFn, clap::Arg)> = GLOBAL_FLAGS
+        .iter()
+        .map(|&(id, _, supported)| {
+            let arg = cmd
+                .get_arguments()
+                .find(|a| a.get_id() == id)
+                .unwrap_or_else(|| panic!("global arg `{id}` must exist"))
+                .clone()
+                .hide(true);
+            (supported, arg)
+        })
+        .collect();
     for cap in COMMAND_CAPABILITIES {
-        if !cap.dry_run {
-            cmd = cmd.mut_subcommand(cap.name, |sub| add_arg_recursive(sub, &hidden_dry_run));
-        }
-        if !cap.json {
-            cmd = cmd.mut_subcommand(cap.name, |sub| add_arg_recursive(sub, &hidden_json));
+        for (supported, arg) in &hidden_args {
+            if !supported(cap) {
+                cmd = cmd.mut_subcommand(cap.name, |sub| add_arg_recursive(sub, arg));
+            }
         }
     }
-    cmd
+    configure_models_short_query(cmd)
 }
 
-/// Build a command tree for `clap_complete` where `--dry-run` and `--json` are only attached to
-/// subcommands whose `COMMAND_CAPABILITIES` entry allows them (`clap_complete` ignores `hide(true)`).
+/// Build a command tree for `clap_complete` where each global flag is only attached to
+/// subcommands whose `COMMAND_CAPABILITIES` entry allows it (`clap_complete` ignores `hide(true)`).
 fn completions_command() -> clap::Command {
-    let mut cmd = configure_models_short_query(
-        Cli::command()
-            .mut_arg("dry_run", |a| a.global(false))
-            .mut_arg("json", |a| a.global(false)),
-    );
-    let sub_dry_run = cmd
-        .get_arguments()
-        .find(|a| a.get_id() == "dry_run")
-        .expect("global --dry-run arg must exist")
-        .clone();
-    let sub_json = cmd
-        .get_arguments()
-        .find(|a| a.get_id() == "json")
-        .expect("global --json arg must exist")
-        .clone();
-    for cap in COMMAND_CAPABILITIES {
-        if cap.dry_run {
-            cmd = cmd.mut_subcommand(cap.name, |sub| add_arg_recursive(sub, &sub_dry_run));
+    let mut cmd = Cli::command();
+    let mut sub_args = Vec::with_capacity(GLOBAL_FLAGS.len());
+    for &(id, _, supported) in GLOBAL_FLAGS {
+        cmd = cmd.mut_arg(id, |a| a.global(false));
+        let mut arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id() == id)
+            .unwrap_or_else(|| panic!("global arg `{id}` must exist"))
+            .clone();
+        if id == "verbose" {
+            let mut clean = clap::Arg::new("verbose")
+                .short('v')
+                .long("verbose")
+                .action(clap::ArgAction::SetTrue);
+            if let Some(help) = arg.get_help() {
+                clean = clean.help(help.clone());
+            }
+            arg = clean;
         }
-        if cap.json {
-            cmd = cmd.mut_subcommand(cap.name, |sub| add_arg_recursive(sub, &sub_json));
+        sub_args.push((supported, arg));
+    }
+    for cap in COMMAND_CAPABILITIES {
+        for (supported, arg) in &sub_args {
+            if supported(cap) {
+                cmd = cmd.mut_subcommand(cap.name, |sub| add_arg_recursive(sub, arg));
+            }
         }
     }
-    cmd
+    cmd.mut_subcommand("models", |sub| sub.mut_arg("query", |a| a.short('q')))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1320,8 +1436,10 @@ async fn run_init(
     dry_run: bool,
     json: bool,
     quiet: bool,
+    color: ColorChoice,
     shutdown: ops::ShutdownRx,
 ) -> Result<u8> {
+    let use_color = should_color(color, std::io::stdout().is_terminal(), no_color_env());
     if let Some(host) = mcp {
         let cfg = Config::load(config_path.as_deref())?;
         let (report, preview_diff) =
@@ -1343,7 +1461,11 @@ async fn run_init(
                 println!("command: {} {}", report.command, report.args.join(" "));
                 println!("env keys: {env_summary}");
                 if !preview_diff.is_empty() {
-                    print!("{preview_diff}");
+                    if use_color {
+                        print!("{}", tasks::colorize_diff(&preview_diff));
+                    } else {
+                        print!("{preview_diff}");
+                    }
                 }
             } else {
                 println!(
@@ -1373,13 +1495,12 @@ async fn run_init(
     } else {
         PathBuf::from(config::PROJECT_CONFIG_NAME)
     };
+    let path_str = path.display().to_string();
     if path.exists() && !force {
-        bail!(
-            "{} already exists (use --force to overwrite)",
-            path.display()
-        );
+        bail!("{path_str} already exists (use --force to overwrite)");
     }
     let interactive = !non_interactive
+        && !dry_run
         && !json
         && !quiet
         && std::io::stdin().is_terminal()
@@ -1392,21 +1513,53 @@ async fn run_init(
         print!("{}", init_wizard::format_next_steps(&path, &wizard));
         return Ok(exit::OK);
     }
-    ops::write_atomic(&path, config::STARTER_CONFIG).await?;
+    let existing = match tokio::fs::read_to_string(&path).await {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("reading {path_str}")),
+    };
+    let changed = existing.as_deref() != Some(config::STARTER_CONFIG);
+    let written = if !dry_run {
+        ops::write_atomic(&path, config::STARTER_CONFIG).await?;
+        true
+    } else {
+        false
+    };
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "ok": true,
-                "path": path.display().to_string(),
+                "path": path_str,
+                "dry_run": dry_run,
+                "changed": changed,
+                "written": written,
             }))?
         );
+    } else if dry_run {
+        if changed {
+            println!("dry-run: would write {path_str}");
+            let diff = tasks::unified_diff(
+                &path_str,
+                existing.as_deref().unwrap_or(""),
+                config::STARTER_CONFIG,
+            );
+            if !diff.is_empty() {
+                if use_color {
+                    print!("{}", tasks::colorize_diff(&diff));
+                } else {
+                    print!("{diff}");
+                }
+            }
+        } else {
+            println!("dry-run: {path_str} already up to date");
+        }
     } else {
-        println!("wrote {}", path.display());
+        println!("wrote {path_str}");
         if !quiet {
             println!(
                 "\nNext steps:\n  1. Save a provider key once (or export env vars / uncomment a provider in {}):\n     mercury keys set zenmux        # hosted LLaDA 2.1 diffusion LLM\n     mercury keys set openrouter    # fast autoregressive fallback\n     export ZENMUX_API_KEY=...      # or set via environment variable\n     export OPENROUTER_API_KEY=...  # or set via environment variable\n     export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server\n  2. Run `mercury doctor` to verify your setup.",
-                path.display()
+                path_str
             );
         }
     }
@@ -1430,6 +1583,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 cli.global.dry_run,
                 cli.global.json,
                 cli.global.quiet,
+                cli.global.color,
                 shutdown,
             )
             .await;
@@ -1561,7 +1715,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     )
                     .into());
                 };
-                conversations::resolve_history(conv_path, continue_last, cid.as_deref())?
+                conversations::resolve_history(conv_path, continue_last, cid.as_deref()).await?
             } else {
                 None
             };
@@ -1996,7 +2150,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 for r in &report.results {
                     println!("{r}");
                 }
-                print_verify_status(report.verify.as_ref());
+                print_verify_status(report.verify.as_ref(), ctx.g.quiet);
                 write_failed_out(
                     failed_out.as_deref(),
                     ctx.g.dry_run,
@@ -2212,14 +2366,10 @@ fn format_live_models_summary(models: &[String], configured_model: &str) -> Stri
 
 async fn run_providers(ctx: &Ctx, with_models: bool) -> Result<u8> {
     let verbose = ctx.g.verbose;
+    let explicit_target = matches!(ctx.g.provider.as_deref(), Some(name) if name != "auto");
+    let selected = ctx.cfg.select_providers(ctx.g.provider.as_deref())?;
     let live_results: std::collections::BTreeMap<String, ProviderModelsStatus> = if with_models {
-        let targets: Vec<(String, config::Provider)> = ctx
-            .cfg
-            .providers
-            .iter()
-            .map(|(name, p)| (name.clone(), p.clone()))
-            .collect();
-        probe_provider_models(ctx, targets, false)
+        probe_provider_models(ctx, selected.clone(), explicit_target)
             .await
             .into_iter()
             .map(|(name, _, status)| (name, status))
@@ -2242,9 +2392,7 @@ async fn run_providers(ctx: &Ctx, with_models: bool) -> Result<u8> {
         true
     };
 
-    let rows: Vec<Value> = ctx
-        .cfg
-        .providers
+    let rows: Vec<Value> = selected
         .iter()
         .map(|(name, p)| {
             let profile_params: std::collections::BTreeMap<_, _> = p
@@ -2315,9 +2463,7 @@ async fn run_providers(ctx: &Ctx, with_models: bool) -> Result<u8> {
             ctx.cfg.default,
             ctx.cfg.fallback.join(" → ")
         );
-        let entries: Vec<(&String, &config::Provider, String)> = ctx
-            .cfg
-            .providers
+        let entries: Vec<(&String, &config::Provider, String)> = selected
             .iter()
             .map(|(name, p)| {
                 let status = if ctx.cfg.is_provider_ready(name) {
@@ -3096,7 +3242,7 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
         .collect();
     let mut rows = Vec::new();
     println_if(
-        !ctx.g.json,
+        !ctx.g.json && !ctx.g.quiet,
         &format!(
             "config files: {}",
             if config_files.is_empty() {
@@ -3106,71 +3252,78 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
             }
         ),
     );
-    if !ctx.g.json {
+    if !ctx.g.json && !ctx.g.quiet {
         if let Some(keys_path) = keys::default_keys_path().filter(|p| p.is_file()) {
             println!("keys file:    {}", keys_path.display());
         }
     }
     let auto = ctx.cfg.candidates(Some("auto")).ok();
-    // Probe every target concurrently: wall time is the slowest probe, not the sum.
-    let probes = targets.into_iter().map(|(name, mut provider)| {
-        let auto = &auto;
-        let extra = &extra;
-        async move {
-            provider.apply_model_override(ctx.g.model.as_deref());
-            let mut row = json!({
-                "name": name,
-                "model": provider.model,
-                "base_url": config::redact_url(&provider.base_url),
-                "diffusion": provider.diffusion
-            });
-            if let Some(src) = provider.api_key_source() {
-                row["api_key_source"] = json!(src);
-            }
-            let mut ok = false;
-            if let Some((status, detail)) = ctx
-                .cfg
-                .provider_readiness_for(&name, explicit_target)
-                .unready_status(&provider)
-            {
-                row["status"] = json!(status);
-                row["detail"] = json!(detail);
-            } else {
-                provider.timeout_secs = provider.timeout_secs.or(Some(20));
-                // Validated above; providers that lack the profile probe without it.
-                let mut client =
-                    Client::for_probe(name.clone(), provider, Ledger::new(None), extra, profile)
-                        .with_shutdown(Some(ctx.shutdown.clone()));
-                client.verbose = ctx.g.verbose;
-                let opts = ChatOptions {
-                    max_tokens: Some(8),
-                    temperature: Some(0.0),
-                    ..Default::default()
-                };
-                match client
-                    .chat(&[Message::user("Reply with the single word: ok")], &opts)
-                    .await
+    // Probe targets concurrently up to --concurrency while preserving provider order.
+    let results =
+        ops::run_unordered_in_order(targets, ctx.concurrency(), |(name, mut provider)| {
+            let auto = &auto;
+            let extra = &extra;
+            async move {
+                provider.apply_model_override(ctx.g.model.as_deref());
+                let mut row = json!({
+                    "name": name,
+                    "model": provider.model,
+                    "base_url": config::redact_url(&provider.base_url),
+                    "diffusion": provider.diffusion
+                });
+                if let Some(src) = provider.api_key_source() {
+                    row["api_key_source"] = json!(src);
+                }
+                let mut ok = false;
+                if let Some((status, detail)) = ctx
+                    .cfg
+                    .provider_readiness_for(&name, explicit_target)
+                    .unready_status(&provider)
                 {
-                    Ok(c) => {
-                        ok = true;
-                        row["status"] = json!("ok");
-                        row["latency_ms"] = json!(c.latency_ms);
-                        row["reply"] = json!(c.text.trim());
-                    }
-                    Err(e) => {
-                        row["status"] = json!("error");
-                        row["detail"] = json!(e.to_string());
+                    row["status"] = json!(status);
+                    row["detail"] = json!(detail);
+                } else {
+                    provider.timeout_secs = provider.timeout_secs.or(Some(20));
+                    // Validated above; providers that lack the profile probe without it.
+                    let mut client = Client::for_probe(
+                        name.clone(),
+                        provider,
+                        Ledger::new(None),
+                        extra,
+                        profile,
+                    )
+                    .with_shutdown(Some(ctx.shutdown.clone()));
+                    client.verbose = ctx.g.verbose;
+                    let opts = ChatOptions {
+                        max_tokens: Some(8),
+                        temperature: Some(0.0),
+                        ..Default::default()
+                    };
+                    match client
+                        .chat(&[Message::user("Reply with the single word: ok")], &opts)
+                        .await
+                    {
+                        Ok(c) => {
+                            ok = true;
+                            row["status"] = json!("ok");
+                            row["latency_ms"] = json!(c.latency_ms);
+                            row["reply"] = json!(c.text.trim());
+                        }
+                        Err(e) => {
+                            row["status"] = json!("error");
+                            row["detail"] = json!(e.to_string());
+                        }
                     }
                 }
+                row["in_auto"] = json!(auto
+                    .as_ref()
+                    .is_some_and(|a| a.iter().any(|(n, _)| n == &name)));
+                (name, row, ok)
             }
-            row["in_auto"] = json!(auto
-                .as_ref()
-                .is_some_and(|a| a.iter().any(|(n, _)| n == &name)));
-            (name, row, ok)
-        }
-    });
+        })
+        .await;
     let mut any_ok = false;
-    for (name, row, ok) in futures::future::join_all(probes).await {
+    for (name, row, ok) in results {
         any_ok |= ok;
         if !ctx.g.json {
             println!(
@@ -3194,7 +3347,7 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
                 "providers": rows
             }))?
         );
-    } else if !any_ok {
+    } else if !any_ok && !ctx.g.quiet {
         print_no_provider_hints();
     }
     Ok(if any_ok { exit::OK } else { exit::ERROR })
@@ -3763,7 +3916,9 @@ fn non_empty_marker(s: &str) -> Result<String, String> {
 
 fn emit_usage_error(msg: &str, json: bool, stdout: &mut impl Write, stderr: &mut impl Write) -> u8 {
     if json {
-        let _ = writeln!(stdout, "{}", ErrorInfo::usage().to_error_envelope(msg));
+        let payload = ErrorInfo::usage().to_error_envelope(msg);
+        let body = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+        let _ = writeln!(stdout, "{body}");
     } else {
         let _ = writeln!(stderr, "mercury: {msg}");
     }
@@ -3780,15 +3935,31 @@ fn check_dry_run(
     if !dry_run {
         return None;
     }
-    let msg =
-        if !command.capabilities().dry_run || matches!(command, Command::Init { mcp: None, .. }) {
-            "--dry-run is only supported for gen, edit, fill, batch, mcp, undo, and init --mcp"
-        } else if matches!(command, Command::Gen { stream: true, .. }) {
-            "--dry-run cannot be combined with --stream"
-        } else {
-            return None;
-        };
+    let msg = if !command.capabilities().dry_run {
+        "--dry-run is only supported for gen, edit, fill, batch, mcp, undo, and init"
+    } else if matches!(command, Command::Gen { stream: true, .. }) {
+        "--dry-run cannot be combined with --stream"
+    } else {
+        return None;
+    };
     Some(emit_usage_error(msg, json, stdout, stderr))
+}
+
+fn is_cli_flag(matches: &clap::ArgMatches, id: &str) -> bool {
+    if matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine) {
+        return true;
+    }
+    matches
+        .subcommand()
+        .is_some_and(|(_, sub)| is_cli_flag(sub, id))
+}
+
+fn explicit_cli_flags(matches: &clap::ArgMatches) -> Vec<&'static str> {
+    GLOBAL_FLAGS
+        .iter()
+        .filter(|&&(id, _, _)| is_cli_flag(matches, id))
+        .map(|&(id, _, _)| id)
+        .collect()
 }
 
 fn has_stdin_target(files: &[PathBuf]) -> bool {
@@ -3800,10 +3971,12 @@ fn check_usage(
     stdin_is_terminal: bool,
     json: bool,
     has_config: bool,
+    explicit_flags: &[&str],
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Option<u8> {
-    if json && !command.capabilities().json {
+    let cap = command.capabilities();
+    if json && !cap.json {
         let (msg, emit_json) = match command {
             Command::Mcp { .. } => (
                 "mcp serves JSON-RPC 2.0 on stdout; it cannot be combined with --json",
@@ -3816,6 +3989,15 @@ fn check_usage(
             _ => ("--json is not supported for this command", true),
         };
         return Some(emit_usage_error(msg, emit_json, stdout, stderr));
+    }
+    for &(id, flag, supported) in GLOBAL_FLAGS {
+        if id != "json" && id != "dry_run" && explicit_flags.contains(&id) && !supported(cap) {
+            let msg = format!(
+                "{flag} is not supported for `{}`",
+                command.subcommand_name()
+            );
+            return Some(emit_usage_error(&msg, json && cap.json, stdout, stderr));
+        }
     }
     if command.confirm_requested() {
         let msg = if json {
@@ -4007,7 +4189,9 @@ fn handle_run_error(
     }
     let info = ErrorInfo::from_anyhow(e);
     if json {
-        let _ = writeln!(stdout, "{}", info.to_error_envelope(&msg));
+        let payload = info.to_error_envelope(&msg);
+        let body = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+        let _ = writeln!(stdout, "{body}");
     } else {
         let _ = writeln!(stderr, "mercury: error: {msg}");
     }
@@ -4077,10 +4261,25 @@ fn spawn_shutdown_listener() -> ops::ShutdownRx {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = match cli_command()
-        .try_get_matches()
-        .and_then(|matches| Cli::from_arg_matches(&matches))
-    {
+    let matches = match cli_command().try_get_matches() {
+        Ok(matches) => matches,
+        Err(err) => {
+            if !err.use_stderr() {
+                err.exit();
+            }
+            if should_emit_json_parse_error(std::env::args_os()) {
+                return ExitCode::from(emit_usage_error(
+                    err.to_string().trim(),
+                    true,
+                    &mut std::io::stdout(),
+                    &mut std::io::stderr(),
+                ));
+            }
+            err.exit();
+        }
+    };
+    let explicit_flags = explicit_cli_flags(&matches);
+    let cli = match Cli::from_arg_matches(&matches) {
         Ok(cli) => cli,
         Err(err) => {
             if !err.use_stderr() {
@@ -4111,6 +4310,7 @@ async fn main() -> ExitCode {
         std::io::stdin().is_terminal(),
         cli.global.json,
         cli.global.config.is_some(),
+        &explicit_flags,
         &mut std::io::stdout(),
         &mut std::io::stderr(),
     ) {
@@ -4178,6 +4378,25 @@ mod tests {
         }
     }
 
+    fn check_usage_default(
+        command: &Command,
+        stdin_is_terminal: bool,
+        json: bool,
+        has_config: bool,
+        stdout: &mut impl Write,
+        stderr: &mut impl Write,
+    ) -> Option<u8> {
+        check_usage(
+            command,
+            stdin_is_terminal,
+            json,
+            has_config,
+            &[],
+            stdout,
+            stderr,
+        )
+    }
+
     #[test]
     fn missing_gen_prompt_formats_json_when_tty_and_json_enabled() {
         for prompt in [None, Some("-".into())] {
@@ -4199,7 +4418,7 @@ mod tests {
             };
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
-            let code = check_usage(&cmd, true, true, false, &mut stdout, &mut stderr);
+            let code = check_usage_default(&cmd, true, true, false, &mut stdout, &mut stderr);
             assert_eq!(code, Some(exit::USAGE));
             assert!(stderr.is_empty());
             let v: Value = serde_json::from_slice(&stdout).unwrap();
@@ -4229,7 +4448,7 @@ mod tests {
             };
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
-            let code = check_usage(&cmd, true, false, false, &mut stdout, &mut stderr);
+            let code = check_usage_default(&cmd, true, false, false, &mut stdout, &mut stderr);
             assert_eq!(code, Some(exit::USAGE));
             assert!(stdout.is_empty());
             assert_eq!(
@@ -4292,19 +4511,19 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&no_prompt, false, true, false, &mut stdout, &mut stderr),
+            check_usage_default(&no_prompt, false, true, false, &mut stdout, &mut stderr),
             None
         );
         assert_eq!(
-            check_usage(&dash_prompt, false, true, false, &mut stdout, &mut stderr),
+            check_usage_default(&dash_prompt, false, true, false, &mut stdout, &mut stderr),
             None
         );
         assert_eq!(
-            check_usage(&with_prompt, true, true, false, &mut stdout, &mut stderr),
+            check_usage_default(&with_prompt, true, true, false, &mut stdout, &mut stderr),
             None
         );
         assert_eq!(
-            check_usage(
+            check_usage_default(
                 &Command::Providers { models: false },
                 true,
                 true,
@@ -4339,7 +4558,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, true, true, false, &mut stdout, &mut stderr),
+            check_usage_default(&cmd, true, true, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stderr.is_empty());
@@ -4349,7 +4568,7 @@ mod tests {
 
         stdout.clear();
         assert_eq!(
-            check_usage(&cmd, true, false, false, &mut stdout, &mut stderr),
+            check_usage_default(&cmd, true, false, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stdout.is_empty());
@@ -4361,7 +4580,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, false, true, false, &mut stdout, &mut stderr),
+            check_usage_default(&cmd, false, true, false, &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
@@ -4388,7 +4607,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, true, true, false, &mut stdout, &mut stderr),
+            check_usage_default(&cmd, true, true, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stderr.is_empty());
@@ -4398,7 +4617,7 @@ mod tests {
 
         stdout.clear();
         assert_eq!(
-            check_usage(&cmd, true, false, false, &mut stdout, &mut stderr),
+            check_usage_default(&cmd, true, false, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stdout.is_empty());
@@ -4410,7 +4629,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, false, true, false, &mut stdout, &mut stderr),
+            check_usage_default(&cmd, false, true, false, &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
@@ -4427,7 +4646,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, true, true, false, &mut stdout, &mut stderr),
+            check_usage(&cmd, true, true, false, &[], &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stderr.is_empty());
@@ -4443,7 +4662,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, false, true, false, &mut stdout, &mut stderr),
+            check_usage(&cmd, false, true, false, &[], &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
@@ -4453,7 +4672,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, true, false, false, &mut stdout, &mut stderr),
+            check_usage(&cmd, true, false, false, &[], &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
@@ -4471,7 +4690,7 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             assert_eq!(
-                check_usage(&other, true, true, false, &mut stdout, &mut stderr),
+                check_usage(&other, true, true, false, &[], &mut stdout, &mut stderr),
                 None
             );
             assert!(stdout.is_empty());
@@ -4499,7 +4718,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&multi, false, true, false, &mut stdout, &mut stderr),
+            check_usage_default(&multi, false, true, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stderr.is_empty());
@@ -4509,7 +4728,7 @@ mod tests {
 
         stdout.clear();
         assert_eq!(
-            check_usage(&multi, false, false, false, &mut stdout, &mut stderr),
+            check_usage_default(&multi, false, false, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stdout.is_empty());
@@ -4536,7 +4755,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&single, false, true, false, &mut stdout, &mut stderr),
+            check_usage_default(&single, false, true, false, &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
@@ -4557,7 +4776,7 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             assert_eq!(
-                check_usage(&cmd, true, true, false, &mut stdout, &mut stderr),
+                check_usage_default(&cmd, true, true, false, &mut stdout, &mut stderr),
                 Some(exit::USAGE)
             );
             assert!(stderr.is_empty());
@@ -4567,7 +4786,7 @@ mod tests {
 
             stdout.clear();
             assert_eq!(
-                check_usage(&cmd, true, false, false, &mut stdout, &mut stderr),
+                check_usage_default(&cmd, true, false, false, &mut stdout, &mut stderr),
                 Some(exit::USAGE)
             );
             assert!(stdout.is_empty());
@@ -4579,7 +4798,7 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             assert_eq!(
-                check_usage(&cmd, false, true, false, &mut stdout, &mut stderr),
+                check_usage_default(&cmd, false, true, false, &mut stdout, &mut stderr),
                 None
             );
             assert!(stdout.is_empty());
@@ -4597,7 +4816,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&with_file, true, true, false, &mut stdout, &mut stderr),
+            check_usage_default(&with_file, true, true, false, &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
@@ -4618,17 +4837,21 @@ mod tests {
     #[test]
     fn write_verify_status_formats_pass_fail_and_none() {
         let mut buf = Vec::new();
-        write_verify_status(None, &mut buf);
+        write_verify_status(None, false, &mut buf);
         assert!(buf.is_empty());
 
-        write_verify_status(Some(&sample_verify(true)), &mut buf);
+        write_verify_status(Some(&sample_verify(true)), false, &mut buf);
         assert_eq!(
             String::from_utf8(buf).unwrap(),
             "mercury: verify passed: cargo test\n"
         );
 
         let mut buf = Vec::new();
-        write_verify_status(Some(&sample_verify(false)), &mut buf);
+        write_verify_status(Some(&sample_verify(true)), true, &mut buf);
+        assert!(buf.is_empty(), "quiet mode should suppress verify passed");
+
+        let mut buf = Vec::new();
+        write_verify_status(Some(&sample_verify(false)), true, &mut buf);
         assert_eq!(
             String::from_utf8(buf).unwrap(),
             "mercury: verify FAILED (cargo test), all changes rolled back:\ntest failed\n"
@@ -4640,7 +4863,7 @@ mod tests {
             error: "permission denied".into(),
         });
         let mut buf = Vec::new();
-        write_verify_status(Some(&partial), &mut buf);
+        write_verify_status(Some(&partial), true, &mut buf);
         assert_eq!(
             String::from_utf8(buf).unwrap(),
             "mercury: verify FAILED (cargo test), rollback FAILED for 1 file(s):\n\
@@ -4653,6 +4876,11 @@ mod tests {
     fn classify_exit_covers_all_four_outcomes_and_precedence() {
         let passed = sample_verify(true);
         let failed = sample_verify(false);
+        let mut dirty_rollback = sample_verify(false);
+        dirty_rollback.revert_errors.push(ops::RevertError {
+            path: "src/lib.rs".into(),
+            error: "permission denied".into(),
+        });
 
         assert_eq!(classify_exit(None, true, true, false), exit::OK);
         assert_eq!(classify_exit(Some(&passed), true, true, false), exit::OK);
@@ -4674,6 +4902,14 @@ mod tests {
         assert_eq!(
             classify_exit(Some(&failed), false, false, false),
             exit::VERIFY_FAILED
+        );
+        assert_eq!(
+            classify_exit(Some(&dirty_rollback), true, true, false),
+            exit::ERROR
+        );
+        assert_eq!(
+            classify_exit(Some(&dirty_rollback), false, true, true),
+            exit::ERROR
         );
     }
 
@@ -4735,7 +4971,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(
+            check_usage_default(
                 &Command::Bench { runs: 0 },
                 false,
                 true,
@@ -4752,7 +4988,7 @@ mod tests {
 
         stdout.clear();
         assert_eq!(
-            check_usage(
+            check_usage_default(
                 &Command::Bench { runs: 0 },
                 false,
                 false,
@@ -4768,7 +5004,7 @@ mod tests {
             "mercury: --runs must be at least 1\n"
         );
         assert_eq!(
-            check_usage(
+            check_usage_default(
                 &Command::Bench { runs: 1 },
                 false,
                 true,
@@ -4783,12 +5019,6 @@ mod tests {
     #[test]
     fn check_dry_run_rejects_non_model_commands_and_stream() {
         let disallowed = [
-            Command::Init {
-                global: false,
-                force: false,
-                mcp: None,
-                non_interactive: false,
-            },
             Command::Providers { models: false },
             Command::Models { query: Vec::new() },
             Command::Config { action: None },
@@ -4912,6 +5142,17 @@ mod tests {
             None
         );
 
+        let init_plain = Command::Init {
+            global: false,
+            force: false,
+            mcp: None,
+            non_interactive: false,
+        };
+        assert_eq!(
+            check_dry_run(&init_plain, true, true, &mut stdout, &mut stderr),
+            None
+        );
+
         let init_mcp = Command::Init {
             global: false,
             force: false,
@@ -4940,32 +5181,57 @@ mod tests {
             "COMMAND_CAPABILITIES must match every top-level clap subcommand 1-to-1"
         );
 
+        let mut root_global_ids: Vec<&str> = cmd
+            .get_arguments()
+            .filter(|a| a.is_global_set())
+            .map(|a| a.get_id().as_str())
+            .collect();
+        let mut spec_ids: Vec<&str> = GLOBAL_FLAGS.iter().map(|&(id, _, _)| id).collect();
+        root_global_ids.sort_unstable();
+        spec_ids.sort_unstable();
+        assert_eq!(
+            root_global_ids, spec_ids,
+            "GLOBAL_FLAGS must cover every global argument on Cli 1-to-1"
+        );
+
         fn assert_flag_visibility_recursive(
             sub: &clap::Command,
             cap: &CommandCapabilities,
             path: &str,
         ) {
-            let dry_run_hidden = sub
-                .get_arguments()
-                .find(|a| a.get_id() == "dry_run")
-                .is_some_and(|a| a.is_hide_set());
-            assert_eq!(
-                dry_run_hidden, !cap.dry_run,
-                "{path}: --dry-run hidden={dry_run_hidden}, expected {}",
-                !cap.dry_run
-            );
-            let json_hidden = sub
-                .get_arguments()
-                .find(|a| a.get_id() == "json")
-                .is_some_and(|a| a.is_hide_set());
-            assert_eq!(
-                json_hidden, !cap.json,
-                "{path}: --json hidden={json_hidden}, expected {}",
-                !cap.json
-            );
+            for &(id, flag, supported) in GLOBAL_FLAGS {
+                let hidden = sub
+                    .get_arguments()
+                    .find(|a| a.get_id() == id)
+                    .is_some_and(|a| a.is_hide_set());
+                let expected_hidden = !supported(cap);
+                assert_eq!(
+                    hidden, expected_hidden,
+                    "{path}: {flag} hidden={hidden}, expected {expected_hidden}"
+                );
+            }
             for nested in sub.get_subcommands() {
                 let nested_path = format!("{path} {}", nested.get_name());
                 assert_flag_visibility_recursive(nested, cap, &nested_path);
+            }
+        }
+
+        fn assert_completions_presence_recursive(
+            sub: &clap::Command,
+            cap: &CommandCapabilities,
+            path: &str,
+        ) {
+            for &(id, flag, supported) in GLOBAL_FLAGS {
+                let present = sub.get_arguments().any(|a| a.get_id() == id);
+                let expected = supported(cap);
+                assert_eq!(
+                    present, expected,
+                    "completions {path}: {flag} present={present}, expected {expected}"
+                );
+            }
+            for nested in sub.get_subcommands() {
+                let nested_path = format!("{path} {}", nested.get_name());
+                assert_completions_presence_recursive(nested, cap, &nested_path);
             }
         }
 
@@ -4974,7 +5240,43 @@ mod tests {
                 .find_subcommand(cap.name)
                 .unwrap_or_else(|| panic!("missing subcommand {}", cap.name));
             assert_flag_visibility_recursive(sub, cap, cap.name);
+
+            let comp_sub = comp_cmd
+                .find_subcommand(cap.name)
+                .unwrap_or_else(|| panic!("missing completions subcommand {}", cap.name));
+            assert_completions_presence_recursive(comp_sub, cap, cap.name);
         }
+    }
+
+    #[test]
+    fn explicit_cli_flags_rejects_unsupported_and_ignores_default_values() {
+        let matches = cli_command()
+            .try_get_matches_from(["mercury", "completions", "bash", "--temperature", "0.2"])
+            .unwrap();
+        let explicit = explicit_cli_flags(&matches);
+        assert!(explicit.contains(&"temperature"));
+        assert!(!explicit.contains(&"color"));
+
+        let cli = Cli::from_arg_matches(&matches).unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(
+                &cli.command,
+                false,
+                false,
+                false,
+                &explicit,
+                &mut stdout,
+                &mut stderr
+            ),
+            Some(exit::USAGE)
+        );
+        assert!(stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            "mercury: --temperature is not supported for `completions`\n"
+        );
     }
 
     #[test]
@@ -4987,7 +5289,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, false, true, false, &mut stdout, &mut stderr),
+            check_usage_default(&cmd, false, true, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(
@@ -5004,7 +5306,7 @@ mod tests {
         stdout.clear();
         stderr.clear();
         assert_eq!(
-            check_usage(&cmd, false, false, false, &mut stdout, &mut stderr),
+            check_usage_default(&cmd, false, false, false, &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
@@ -5052,7 +5354,7 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             assert_eq!(
-                check_usage(&ok_cmd, false, false, false, &mut stdout, &mut stderr),
+                check_usage_default(&ok_cmd, false, false, false, &mut stdout, &mut stderr),
                 None
             );
 
@@ -5095,7 +5397,7 @@ mod tests {
                 stdout.clear();
                 stderr.clear();
                 assert_eq!(
-                    check_usage(bad, false, false, false, &mut stdout, &mut stderr),
+                    check_usage_default(bad, false, false, false, &mut stdout, &mut stderr),
                     Some(exit::USAGE)
                 );
                 assert!(stdout.is_empty());
@@ -5106,7 +5408,7 @@ mod tests {
                 stdout.clear();
                 stderr.clear();
                 assert_eq!(
-                    check_usage(bad, false, true, false, &mut stdout, &mut stderr),
+                    check_usage_default(bad, false, true, false, &mut stdout, &mut stderr),
                     Some(exit::USAGE)
                 );
                 assert!(stderr.is_empty());
@@ -5174,7 +5476,7 @@ mod tests {
                 stdout.clear();
                 stderr.clear();
                 assert_eq!(
-                    check_usage(cmd, false, false, false, &mut stdout, &mut stderr),
+                    check_usage_default(cmd, false, false, false, &mut stdout, &mut stderr),
                     Some(exit::USAGE)
                 );
                 assert!(std::str::from_utf8(&stderr).unwrap().contains(
@@ -5215,7 +5517,7 @@ mod tests {
             stdout.clear();
             stderr.clear();
             assert_eq!(
-                check_usage(&cmd, false, json, false, &mut stdout, &mut stderr),
+                check_usage_default(&cmd, false, json, false, &mut stdout, &mut stderr),
                 Some(exit::USAGE)
             );
             if json {
@@ -5236,7 +5538,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, true, true, false, &mut stdout, &mut stderr),
+            check_usage_default(&cmd, true, true, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stderr.is_empty());
@@ -5250,11 +5552,11 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, true, false, false, &mut stdout, &mut stderr),
+            check_usage_default(&cmd, true, false, false, &mut stdout, &mut stderr),
             None
         );
         assert_eq!(
-            check_usage(&cmd, false, false, false, &mut stdout, &mut stderr),
+            check_usage_default(&cmd, false, false, false, &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
@@ -5388,6 +5690,11 @@ mod tests {
                 exit::USAGE
             );
             assert!(stderr.is_empty());
+            let raw = std::str::from_utf8(&stdout).unwrap();
+            assert!(
+                raw.contains("\n  \"ok\": false"),
+                "JSON usage error should be pretty-printed, got: {raw}"
+            );
             let v: Value = serde_json::from_slice(&stdout).unwrap();
             assert_eq!(v["ok"], false);
             assert!(v["error"].as_str().unwrap().contains("bad "));
@@ -5408,6 +5715,11 @@ mod tests {
             exit::ERROR
         );
         assert!(stderr.is_empty());
+        let raw = std::str::from_utf8(&stdout).unwrap();
+        assert!(
+            raw.contains("\n  \"ok\": false"),
+            "JSON runtime error should be pretty-printed, got: {raw}"
+        );
         let v: Value = serde_json::from_slice(&stdout).unwrap();
         assert_eq!(v["ok"], false);
         assert_eq!(v["error"], "connection refused");
@@ -5446,7 +5758,7 @@ mod tests {
                 let mut stdout = Vec::new();
                 let mut stderr = Vec::new();
                 assert_eq!(
-                    check_usage(&cmd, is_tty, true, false, &mut stdout, &mut stderr),
+                    check_usage_default(&cmd, is_tty, true, false, &mut stdout, &mut stderr),
                     Some(exit::USAGE)
                 );
                 assert!(stderr.is_empty());
@@ -5456,7 +5768,7 @@ mod tests {
 
                 stdout.clear();
                 assert_eq!(
-                    check_usage(&cmd, is_tty, false, false, &mut stdout, &mut stderr),
+                    check_usage_default(&cmd, is_tty, false, false, &mut stdout, &mut stderr),
                     Some(exit::USAGE)
                 );
                 assert!(stdout.is_empty());
@@ -5529,7 +5841,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, false, true, true, &mut stdout, &mut stderr),
+            check_usage_default(&cmd, false, true, true, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stderr.is_empty());
@@ -5539,7 +5851,7 @@ mod tests {
 
         stdout.clear();
         assert_eq!(
-            check_usage(&cmd, false, false, true, &mut stdout, &mut stderr),
+            check_usage_default(&cmd, false, false, true, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stdout.is_empty());
@@ -5557,11 +5869,11 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&local_init, false, false, true, &mut stdout, &mut stderr),
+            check_usage_default(&local_init, false, false, true, &mut stdout, &mut stderr),
             None
         );
         assert_eq!(
-            check_usage(&cmd, false, false, false, &mut stdout, &mut stderr),
+            check_usage_default(&cmd, false, false, false, &mut stdout, &mut stderr),
             None
         );
 
@@ -5574,7 +5886,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&mcp_init, false, false, true, &mut stdout, &mut stderr),
+            check_usage_default(&mcp_init, false, false, true, &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
@@ -5587,7 +5899,7 @@ mod tests {
             non_interactive: false,
         };
         assert_eq!(
-            check_usage(
+            check_usage_default(
                 &mcp_global_init,
                 false,
                 false,
@@ -5736,7 +6048,7 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             assert_eq!(
-                check_usage(cmd, true, true, false, &mut stdout, &mut stderr),
+                check_usage(cmd, true, true, false, &[], &mut stdout, &mut stderr),
                 Some(exit::USAGE)
             );
             let v: Value = serde_json::from_slice(&stdout).unwrap();
@@ -5748,7 +6060,7 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             assert_eq!(
-                check_usage(cmd, false, false, false, &mut stdout, &mut stderr),
+                check_usage(cmd, false, false, false, &[], &mut stdout, &mut stderr),
                 Some(exit::USAGE)
             );
             assert!(String::from_utf8(stderr)
@@ -5761,7 +6073,7 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             assert_eq!(
-                check_usage(cmd, true, false, false, &mut stdout, &mut stderr),
+                check_usage(cmd, true, false, false, &[], &mut stdout, &mut stderr),
                 None
             );
         }
@@ -5791,6 +6103,7 @@ mod tests {
                     tty,
                     false,
                     false,
+                    &[],
                     &mut stdout,
                     &mut stderr
                 ),
@@ -5834,7 +6147,7 @@ mod tests {
                 let mut stdout = Vec::new();
                 let mut stderr = Vec::new();
                 assert_eq!(
-                    check_usage(cmd, tty, false, false, &mut stdout, &mut stderr),
+                    check_usage(cmd, tty, false, false, &[], &mut stdout, &mut stderr),
                     Some(exit::USAGE)
                 );
                 assert!(String::from_utf8(stderr).unwrap().contains("stdin (-)"));
@@ -5855,7 +6168,15 @@ mod tests {
                 let mut stdout = Vec::new();
                 let mut stderr = Vec::new();
                 assert_eq!(
-                    check_usage(&batch_stdin, tty, false, false, &mut stdout, &mut stderr),
+                    check_usage(
+                        &batch_stdin,
+                        tty,
+                        false,
+                        false,
+                        &[],
+                        &mut stdout,
+                        &mut stderr
+                    ),
                     Some(exit::USAGE)
                 );
                 assert!(String::from_utf8(stderr).unwrap().contains("stdin"));
@@ -5886,6 +6207,7 @@ mod tests {
                     tty,
                     false,
                     false,
+                    &[],
                     &mut stdout,
                     &mut stderr
                 ),
@@ -6139,7 +6461,7 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             assert_eq!(
-                check_usage(&cmd, is_tty, true, false, &mut stdout, &mut stderr),
+                check_usage(&cmd, is_tty, true, false, &[], &mut stdout, &mut stderr),
                 Some(exit::USAGE)
             );
             assert!(stderr.is_empty());
@@ -6149,7 +6471,7 @@ mod tests {
 
             stdout.clear();
             assert_eq!(
-                check_usage(&cmd, is_tty, false, false, &mut stdout, &mut stderr),
+                check_usage(&cmd, is_tty, false, false, &[], &mut stdout, &mut stderr),
                 Some(exit::USAGE)
             );
             assert!(stdout.is_empty());
@@ -6169,7 +6491,7 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             assert_eq!(
-                check_usage(&valid, false, false, false, &mut stdout, &mut stderr),
+                check_usage(&valid, false, false, false, &[], &mut stdout, &mut stderr),
                 None
             );
         }
