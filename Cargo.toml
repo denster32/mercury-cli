@@ -24,17 +24,17 @@ clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
 futures = "0.3"
 ignore = "0.4"
-jsonschema = { version = "0.66", default-features = false }
-rand = "0.9"
+jsonschema = { version = "0.67", default-features = false }
+rand = "0.10"
 regex-lite = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-similar = "2"
+similar = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util", "io-std", "process", "signal", "time", "fs", "sync", "net"] }
-toml = "0.8"
-toml_edit = "0.22"
+toml = "1.2"
+toml_edit = "0.25"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
