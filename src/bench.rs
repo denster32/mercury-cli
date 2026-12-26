@@ -37,6 +37,7 @@ pub struct BenchOptions {
     pub runs: u32,
     pub verbose: bool,
     pub concurrency: usize,
+    pub shutdown: Option<crate::ops::ShutdownRx>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -128,7 +129,8 @@ async fn probe_provider(
         ledger,
         &opts.extra,
         applied_profile.as_deref(),
-    );
+    )
+    .with_shutdown(opts.shutdown.clone());
     client.verbose = opts.verbose;
 
     let messages = [Message::system(BENCH_SYSTEM), Message::user(BENCH_PROMPT)];
@@ -189,9 +191,13 @@ pub async fn run_bench(cfg: &Config, opts: &BenchOptions) -> Result<BenchReport>
         config::validate_profile(&targets, pr)?;
     }
     let ledger = Ledger::new(opts.max_cost.or(cfg.max_cost_usd));
-    let providers = crate::ops::run_unordered_in_order(targets, opts.concurrency, |(n, p)| {
-        probe_provider(cfg, n, p, opts, Arc::clone(&ledger), explicit_target)
-    })
+    let providers = crate::ops::run_unordered_in_order_with_progress(
+        targets,
+        opts.concurrency,
+        opts.shutdown.clone(),
+        |(n, p)| probe_provider(cfg, n, p, opts, Arc::clone(&ledger), explicit_target),
+        None::<fn(usize, &BenchRow)>,
+    )
     .await;
     let (probed, passed, _) = summarize(&providers);
     Ok(BenchReport {
@@ -414,5 +420,70 @@ mod tests {
         assert!(lines[3].contains("down-model"));
         assert!(!lines[3].contains("error (0/3)"));
         assert!(lines[3].contains("connection refused"));
+    }
+
+    #[tokio::test]
+    async fn run_bench_cancels_inflight_and_skips_queued_providers_on_shutdown() {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut tx = Some(seen_tx);
+            while let Ok((mut sock, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                if let Some(tx) = tx.take() {
+                    let _ = tx.send(());
+                }
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+
+        let base_url = format!("http://{addr}/v1");
+        let mut providers = BTreeMap::new();
+        providers.insert("p1".into(), crate::test_support::stub_provider(&base_url));
+        providers.insert("p2".into(), crate::test_support::stub_provider(&base_url));
+        let mut cfg = Config::from_file(crate::config::ConfigFile::default(), vec![]).unwrap();
+        cfg.default = "p1".into();
+        cfg.fallback = vec!["p1".into(), "p2".into()];
+        cfg.providers = providers;
+
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let opts = BenchOptions {
+            provider: None,
+            model: None,
+            profile: None,
+            extra: serde_json::Map::new(),
+            temperature: None,
+            max_cost: None,
+            runs: 2,
+            verbose: false,
+            concurrency: 1,
+            shutdown: Some(rx),
+        };
+
+        let started = Instant::now();
+        let fut = run_bench(&cfg, &opts);
+        tokio::pin!(fut);
+        let report = tokio::select! {
+            res = &mut fut => res.unwrap(),
+            _ = seen_rx => {
+                let _ = tx.send(Some(130));
+                fut.await.unwrap()
+            }
+        };
+
+        assert!(!report.ok);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }
