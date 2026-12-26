@@ -227,6 +227,7 @@ pub fn failed_jsonl(raw_lines: &[String], results: &[Value]) -> String {
 pub struct BatchReport {
     pub results: Vec<Value>,
     pub verify: Option<VerifyReport>,
+    pub undo_saved: bool,
     pub commit: Option<crate::undo::CommitReport>,
     pub error: Option<String>,
 }
@@ -730,6 +731,7 @@ where
     BatchReport {
         results: serialize_outcomes(outcomes),
         verify: post.verify,
+        undo_saved: post.undo_saved,
         commit: post.commit,
         error: post.commit_error,
     }
@@ -898,6 +900,7 @@ where
     BatchReport {
         results: serialize_outcomes(outcomes),
         verify: post.verify,
+        undo_saved: post.undo_saved,
         commit: post.commit,
         error: post.commit_error,
     }
@@ -2468,6 +2471,7 @@ mod tests {
                 json!({ "id": 1, "ok": true }),
             ],
             verify: None,
+            undo_saved: false,
             commit: None,
             error: None,
         };
@@ -2490,6 +2494,7 @@ mod tests {
                 json!({ "id": 1, "ok": false, "error": "boom" }),
             ],
             verify: None,
+            undo_saved: false,
             commit: None,
             error: None,
         };
@@ -2512,6 +2517,7 @@ mod tests {
                 stop_reason: None,
                 repair_errors: vec![],
             }),
+            undo_saved: false,
             commit: None,
             error: None,
         };
@@ -2535,6 +2541,7 @@ mod tests {
                 stop_reason: None,
                 repair_errors: vec![],
             }),
+            undo_saved: false,
             commit: None,
             error: None,
         };
