@@ -323,7 +323,7 @@ enum Command {
         #[arg(long = "query", value_name = "TERM")]
         query: Vec<String>,
     },
-    /// Inspect resolved config paths, merged settings, and effective sources offline.
+    /// Inspect and update resolved config paths, merged settings, and effective sources offline.
     Config {
         #[command(subcommand)]
         action: Option<ConfigCommand>,
@@ -432,12 +432,42 @@ enum CacheAction {
     Path,
 }
 
-#[derive(Subcommand, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Subcommand, Clone, Debug, PartialEq, Eq)]
 enum ConfigCommand {
     /// Show merged settings, effective sources, and redacted provider config (default).
     Show,
     /// Show resolved config file paths and whether they exist.
     Path,
+    /// Get the effective value and source layer for a setting key.
+    Get {
+        /// Dot-separated setting key (e.g. history, cache.enabled, logging.content, providers.zenmux.model).
+        key: String,
+    },
+    /// Validate and set a config setting in the global, project, or explicit config file.
+    Set {
+        /// Dot-separated setting key (e.g. history, cache.enabled, concurrency, providers.zenmux.timeout_secs).
+        key: String,
+        /// Value to set (for `fallback`, pass a comma-separated list or multiple provider names).
+        #[arg(required = true, num_args = 1.., allow_hyphen_values = true)]
+        value: Vec<String>,
+        /// Write to the global config file (default when neither --project nor --config is passed).
+        #[arg(long, conflicts_with = "project")]
+        global: bool,
+        /// Write to the project `.mercury.toml` (existing ancestor `.mercury.toml` or `./.mercury.toml`).
+        #[arg(long, conflicts_with = "global")]
+        project: bool,
+    },
+    /// Remove a config setting from the global, project, or explicit config file.
+    Unset {
+        /// Dot-separated setting key to remove.
+        key: String,
+        /// Edit the global config file (default when neither --project nor --config is passed).
+        #[arg(long, conflicts_with = "project")]
+        global: bool,
+        /// Edit the project `.mercury.toml` (existing ancestor `.mercury.toml` or `./.mercury.toml`).
+        #[arg(long, conflicts_with = "global")]
+        project: bool,
+    },
 }
 
 #[derive(Args, Clone, Copy, Debug)]
@@ -1695,6 +1725,42 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
         Command::Config {
             action: Some(ConfigCommand::Path),
         } => return run_config_path(cli.global.config.as_deref(), cli.global.json),
+        Command::Config {
+            action:
+                Some(ConfigCommand::Set {
+                    key,
+                    value,
+                    global,
+                    project,
+                }),
+        } => {
+            return run_config_set(
+                &key,
+                &value,
+                global,
+                project,
+                cli.global.config.as_deref(),
+                cli.global.json,
+            )
+            .await;
+        }
+        Command::Config {
+            action:
+                Some(ConfigCommand::Unset {
+                    key,
+                    global,
+                    project,
+                }),
+        } => {
+            return run_config_unset(
+                &key,
+                global,
+                project,
+                cli.global.config.as_deref(),
+                cli.global.json,
+            )
+            .await;
+        }
         Command::Keys {
             action: KeysAction::Path,
         } => return run_keys_path(cli.global.json),
@@ -2370,7 +2436,10 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
         Command::Models { query } => run_models(&ctx, &query).await,
         Command::Config { action } => match action.unwrap_or(ConfigCommand::Show) {
             ConfigCommand::Show => run_config_show(&ctx),
-            ConfigCommand::Path => unreachable!("handled before config load"),
+            ConfigCommand::Get { key } => run_config_get(&ctx, &key),
+            ConfigCommand::Path | ConfigCommand::Set { .. } | ConfigCommand::Unset { .. } => {
+                unreachable!("handled before config load")
+            }
         },
         Command::Doctor => doctor(&ctx).await,
         Command::Bench { runs } => run_bench(&ctx, runs).await,
@@ -3152,6 +3221,30 @@ struct ConfigShowJson<'a> {
     report: &'a config::ConfigReport,
 }
 
+#[derive(Serialize)]
+struct ConfigGetJson<'a> {
+    ok: bool,
+    #[serde(flatten)]
+    result: &'a config::ConfigGetResult,
+}
+
+#[derive(Serialize)]
+struct ConfigSetJson {
+    ok: bool,
+    key: String,
+    value: Value,
+    path: String,
+    changed: bool,
+}
+
+#[derive(Serialize)]
+struct ConfigUnsetJson {
+    ok: bool,
+    key: String,
+    path: String,
+    changed: bool,
+}
+
 fn format_path_status(entry: &config::ConfigPathEntry) -> &'static str {
     if entry.active {
         "active"
@@ -3249,6 +3342,7 @@ fn run_config_show(ctx: &Ctx) -> Result<u8> {
             src("require_clean_git")
         );
         println!("undo:          {}  [{}]", report.undo, src("undo"));
+        println!("history:       {}  [{}]", report.history, src("history"));
         let log_src = |k: &str| {
             report
                 .logging
@@ -3277,6 +3371,30 @@ fn run_config_show(ctx: &Ctx) -> Result<u8> {
             "  max_chars:   {}  [{}]",
             report.logging.max_chars,
             log_src("max_chars")
+        );
+        let cache_src = |k: &str| {
+            report
+                .cache
+                .field_sources
+                .get(k)
+                .copied()
+                .unwrap_or(config::ConfigSource::Preset)
+        };
+        println!("\ncache:");
+        println!(
+            "  enabled:     {}  [{}]",
+            report.cache.enabled,
+            cache_src("enabled")
+        );
+        println!(
+            "  dir:         {}  [{}]",
+            report.cache.dir.as_deref().unwrap_or("(unavailable)"),
+            cache_src("dir")
+        );
+        println!(
+            "  ttl_secs:    {}  [{}]",
+            report.cache.ttl_secs,
+            cache_src("ttl_secs")
         );
         if report.instructions.configured {
             let source_tag = report
@@ -3369,6 +3487,121 @@ fn run_config_show(ctx: &Ctx) -> Result<u8> {
                 println!("    profiles: {}", profiles.join(", "));
             }
         }
+    }
+    Ok(exit::OK)
+}
+
+fn run_config_get(ctx: &Ctx, raw_key: &str) -> Result<u8> {
+    let key = config::ConfigKey::parse(raw_key)?;
+    let cwd = std::env::current_dir().ok();
+    let result = ctx
+        .cfg
+        .get_setting(&key, ctx.g.config.as_deref(), cwd.as_deref())?;
+    if ctx.g.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ConfigGetJson {
+                ok: true,
+                result: &result,
+            })?
+        );
+    } else if let Some(source) = result.source {
+        println!("{}  [{source}]", result.display_value());
+    } else {
+        println!("{}", result.display_value());
+    }
+    Ok(exit::OK)
+}
+
+async fn run_config_set(
+    raw_key: &str,
+    raw_values: &[String],
+    global: bool,
+    project: bool,
+    explicit: Option<&Path>,
+    json_out: bool,
+) -> Result<u8> {
+    let key = config::ConfigKey::parse(raw_key)?;
+    let value = config::ConfigValue::parse_for_key(&key, raw_values)?;
+    let cwd = std::env::current_dir().ok();
+    let target = config::resolve_edit_target(explicit, global, project, cwd.as_deref())?;
+    let existing = match tokio::fs::read_to_string(&target).await {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(e).with_context(|| format!("reading config file {}", target.display()));
+        }
+    };
+    let rendered = config::apply_config_set(&existing, &key, &value)?;
+    let changed = rendered != existing || !target.exists();
+    if changed {
+        ops::write_atomic(&target, &rendered).await?;
+    }
+    let path_str = target.display().to_string();
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ConfigSetJson {
+                ok: true,
+                key: key.canonical(),
+                value: value.to_redacted_json(&key),
+                path: path_str,
+                changed,
+            })?
+        );
+    } else {
+        println!(
+            "Set {} = {} in {}",
+            key.canonical(),
+            value.display_redacted(&key),
+            path_str
+        );
+    }
+    Ok(exit::OK)
+}
+
+async fn run_config_unset(
+    raw_key: &str,
+    global: bool,
+    project: bool,
+    explicit: Option<&Path>,
+    json_out: bool,
+) -> Result<u8> {
+    let key = config::ConfigKey::parse(raw_key)?;
+    let cwd = std::env::current_dir().ok();
+    let target = config::resolve_edit_target(explicit, global, project, cwd.as_deref())?;
+    let (existing, existed) = match tokio::fs::read_to_string(&target).await {
+        Ok(content) => (content, true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), false),
+        Err(e) => {
+            return Err(e).with_context(|| format!("reading config file {}", target.display()));
+        }
+    };
+    let (rendered, changed) = if existed {
+        config::apply_config_unset(&existing, &key)?
+    } else {
+        // Still validate that the key is writable (e.g. reject nested provider tables).
+        let _ = config::apply_config_unset("", &key)?;
+        (String::new(), false)
+    };
+    if changed {
+        ops::write_atomic(&target, &rendered).await?;
+    }
+    let path_str = target.display().to_string();
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ConfigUnsetJson {
+                ok: true,
+                key: key.canonical(),
+                path: path_str,
+                changed,
+            })?
+        );
+    } else if changed {
+        println!("Unset {} in {}", key.canonical(), path_str);
+    } else {
+        println!("{} is not set in {}", key.canonical(), path_str);
     }
     Ok(exit::OK)
 }
