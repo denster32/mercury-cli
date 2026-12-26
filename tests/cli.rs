@@ -28924,3 +28924,314 @@ fn write_commands_emit_single_stderr_undo_hint_unless_quiet_or_json() {
         .clone();
     assert!(!String::from_utf8(gen_json.stderr).unwrap().contains(hint));
 }
+
+#[test]
+fn conversations_list_show_delete_clear_and_path_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|req, _| {
+        let prompt = user_prompt(req);
+        (200, reply(&format!("Reply to: {prompt}")))
+    });
+    let cfg = stub_config_with_history(dir.path(), &stub.url);
+    let conv_file = dir.path().join(".mercury-test-conversations.jsonl");
+
+    // 1. Empty state: list (default + explicit), show --last -> exit 2, clear idempotent, path
+    let empty_list = mercury(dir.path(), &cfg)
+        .args(["conversations"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(
+        String::from_utf8_lossy(&empty_list.stdout).contains("no saved conversations"),
+        "expected empty-state message"
+    );
+
+    let empty_json_out = mercury(dir.path(), &cfg)
+        .args(["--json", "conversations", "list"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let empty_json: Value = serde_json::from_slice(&empty_json_out.stdout).unwrap();
+    assert_eq!(empty_json["ok"], true);
+    assert_eq!(empty_json["exists"], false);
+    assert_eq!(empty_json["total_conversations"], 0);
+    assert_eq!(empty_json["conversations"].as_array().unwrap().len(), 0);
+
+    let path_missing_out = mercury(dir.path(), &cfg)
+        .args(["--json", "conversations", "path"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let path_missing_json: Value = serde_json::from_slice(&path_missing_out.stdout).unwrap();
+    assert_eq!(path_missing_json["ok"], true);
+    assert_eq!(path_missing_json["exists"], false);
+    assert_eq!(path_missing_json["path"], conv_file.display().to_string());
+
+    mercury(dir.path(), &cfg)
+        .args(["conversations", "show", "--last"])
+        .assert()
+        .code(2);
+
+    let clear_absent = mercury(dir.path(), &cfg)
+        .args(["--json", "conversations", "clear"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let clear_absent_json: Value = serde_json::from_slice(&clear_absent.stdout).unwrap();
+    assert_eq!(clear_absent_json["ok"], true);
+    assert_eq!(clear_absent_json["cleared"], false);
+
+    // 2. Create two conversations via `mercury gen`, then continue the first so it becomes latest
+    let gen1 = mercury(dir.path(), &cfg)
+        .args([
+            "--json",
+            "gen",
+            "--system",
+            "Be concise",
+            "First alpha prompt",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let cid1 = serde_json::from_slice::<Value>(&gen1.stdout).unwrap()["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let gen2 = mercury(dir.path(), &cfg)
+        .args(["--json", "gen", "Second beta prompt with uniquetoken"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let cid2 = serde_json::from_slice::<Value>(&gen2.stdout).unwrap()["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(cid1, cid2);
+
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--cid", &cid1, "Follow-up on alpha"])
+        .assert()
+        .success();
+
+    // 3. `conversations` / `conv list` (including under --no-log): cid1 is most recent (2 turns), cid2 second (1 turn)
+    let list_json_out = mercury(dir.path(), &cfg)
+        .args(["--no-log", "--json", "conv", "list"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let list_json: Value = serde_json::from_slice(&list_json_out.stdout).unwrap();
+    assert_eq!(list_json["ok"], true);
+    assert_eq!(list_json["exists"], true);
+    assert_eq!(list_json["total_conversations"], 2);
+    let convs = list_json["conversations"].as_array().unwrap();
+    assert_eq!(convs.len(), 2);
+    assert_eq!(convs[0]["conversation_id"], cid1);
+    assert_eq!(convs[0]["turns"], 2);
+    assert_eq!(convs[0]["provider"], "stub");
+    assert_eq!(convs[0]["model"], "stub-dllm");
+    assert!(convs[0]["preview"]
+        .as_str()
+        .unwrap()
+        .contains("First alpha prompt"));
+    assert_eq!(convs[1]["conversation_id"], cid2);
+    assert_eq!(convs[1]["turns"], 1);
+
+    // Human list output includes IDs, turn counts, model, and previews
+    let list_human = mercury(dir.path(), &cfg)
+        .args(["conversations"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let list_human_str = String::from_utf8_lossy(&list_human.stdout);
+    assert!(list_human_str.contains(&cid1));
+    assert!(list_human_str.contains(&cid2));
+    assert!(list_human_str.contains("2 turns"));
+    assert!(list_human_str.contains("stub/stub-dllm"));
+
+    // `-n` / `--limit` and `--query` filtering
+    let limited_out = mercury(dir.path(), &cfg)
+        .args(["--json", "conversations", "-n", "1"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let limited_json: Value = serde_json::from_slice(&limited_out.stdout).unwrap();
+    assert_eq!(limited_json["conversations"].as_array().unwrap().len(), 1);
+    assert_eq!(limited_json["conversations"][0]["conversation_id"], cid1);
+
+    let queried_out = mercury(dir.path(), &cfg)
+        .args(["--json", "conversations", "list", "--query", "UNIQUETOKEN"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let queried_json: Value = serde_json::from_slice(&queried_out.stdout).unwrap();
+    assert_eq!(queried_json["conversations"].as_array().unwrap().len(), 1);
+    assert_eq!(queried_json["conversations"][0]["conversation_id"], cid2);
+
+    // 4. `show --last` (should be cid1 with 2 turns in chronological order) & `show <id>`
+    let show_last_out = mercury(dir.path(), &cfg)
+        .args(["--json", "conversations", "show", "--last"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let show_last: Value = serde_json::from_slice(&show_last_out.stdout).unwrap();
+    assert_eq!(show_last["ok"], true);
+    assert_eq!(show_last["conversation_id"], cid1);
+    assert_eq!(show_last["turn_count"], 2);
+    let turns = show_last["turns"].as_array().unwrap();
+    assert_eq!(turns[0]["system"], "Be concise");
+    assert_eq!(turns[0]["user"], "First alpha prompt");
+    assert_eq!(turns[1]["user"], "Follow-up on alpha");
+
+    let show_human = mercury(dir.path(), &cfg)
+        .args(["conversations", "show", &cid1])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let show_human_str = String::from_utf8_lossy(&show_human.stdout);
+    assert!(show_human_str.contains("Turn 1"));
+    assert!(show_human_str.contains("Turn 2"));
+    assert!(show_human_str.contains("System:\nBe concise"));
+    assert!(show_human_str.contains("First alpha prompt"));
+    assert!(show_human_str.contains("Follow-up on alpha"));
+
+    // Unknown ID -> exit code 2
+    mercury(dir.path(), &cfg)
+        .args(["conversations", "show", "deadbeef"])
+        .assert()
+        .code(2);
+
+    // Invalid flag combinations -> exit code 2
+    mercury(dir.path(), &cfg)
+        .args(["conversations", "-n", "1", "path"])
+        .assert()
+        .code(2);
+
+    // 5. `delete <id>` removes only target thread and preserves private permissions
+    let del_out = mercury(dir.path(), &cfg)
+        .args(["--json", "conversations", "delete", &cid1])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let del_json: Value = serde_json::from_slice(&del_out.stdout).unwrap();
+    assert_eq!(del_json["ok"], true);
+    assert_eq!(del_json["conversation_id"], cid1);
+    assert_eq!(del_json["removed_turns"], 2);
+
+    assert!(!mercury::conversations::conversation_file_path(&conv_file, &cid1).exists());
+    assert!(mercury::conversations::conversation_file_path(&conv_file, &cid2).exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let conv_dir = mercury::conversations::store_dir(&conv_file);
+        let dir_mode = std::fs::metadata(&conv_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let idx_mode = std::fs::metadata(conv_dir.join("index.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(idx_mode, 0o600);
+        let c2_mode = std::fs::metadata(mercury::conversations::conversation_file_path(
+            &conv_file, &cid2,
+        ))
+        .unwrap()
+        .permissions()
+        .mode()
+            & 0o777;
+        assert_eq!(c2_mode, 0o600);
+    }
+
+    // Deleting missing ID -> exit code 2
+    let del_missing = mercury(dir.path(), &cfg)
+        .args(["--json", "conversations", "delete", &cid1])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let del_missing_json: Value = serde_json::from_slice(&del_missing.stdout).unwrap();
+    assert_eq!(del_missing_json["ok"], false);
+    assert_eq!(del_missing_json["error_code"], "usage_error");
+
+    // Remaining list has only cid2
+    let after_del = mercury(dir.path(), &cfg)
+        .args(["--json", "conversations"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let after_del_json: Value = serde_json::from_slice(&after_del.stdout).unwrap();
+    assert_eq!(after_del_json["conversations"].as_array().unwrap().len(), 1);
+    assert_eq!(after_del_json["conversations"][0]["conversation_id"], cid2);
+
+    // 6. `clear` deletes store and succeeds idempotently on second call
+    let clear1 = mercury(dir.path(), &cfg)
+        .args(["--json", "conversations", "clear"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&clear1.stdout).unwrap()["cleared"],
+        true
+    );
+    assert!(!mercury::conversations::store_exists(&conv_file));
+
+    let clear2 = mercury(dir.path(), &cfg)
+        .args(["--json", "conversations", "clear"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&clear2.stdout).unwrap()["cleared"],
+        false
+    );
+}
+
+#[test]
+fn conversations_path_honors_xdg_state_home_and_env_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let xdg_state = dir.path().join("xdg_state");
+    let expected_xdg = xdg_state.join("mercury").join("conversations.jsonl");
+
+    let out_xdg = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .env_remove("MERCURY_CONVERSATIONS_FILE")
+        .env("XDG_STATE_HOME", &xdg_state)
+        .args(["conversations", "path"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(
+        String::from_utf8_lossy(&out_xdg.stdout).trim(),
+        expected_xdg.display().to_string()
+    );
+
+    let custom = dir.path().join("custom-conv.jsonl");
+    let out_env = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .env("MERCURY_CONVERSATIONS_FILE", &custom)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .args(["--json", "conversations", "path"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let json_env: Value = serde_json::from_slice(&out_env.stdout).unwrap();
+    assert_eq!(json_env["ok"], true);
+    assert_eq!(json_env["path"], custom.display().to_string());
+    assert_eq!(json_env["exists"], false);
+}

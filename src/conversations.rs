@@ -22,6 +22,28 @@ pub const MAX_CONVERSATIONS: usize = 50;
 const INDEX_FILE: &str = "index.json";
 const LOCK_FILE: &str = ".lock";
 
+/// Maximum character length of a single-line prompt preview in conversation listings.
+const PREVIEW_MAX_CHARS: usize = 72;
+
+/// Summary of one saved conversation thread, ordered by most recent activity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConversationSummary {
+    pub conversation_id: String,
+    pub updated_at: String,
+    pub turns: usize,
+    pub provider: String,
+    pub model: String,
+    pub preview: String,
+}
+
+/// Result of listing saved conversations from the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationList {
+    pub exists: bool,
+    pub total_conversations: usize,
+    pub conversations: Vec<ConversationSummary>,
+}
+
 /// One persisted turn in a `mercury gen` conversation thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationTurn {
@@ -375,6 +397,248 @@ pub fn prune_turns(
         .into_iter()
         .filter(|t| keep_ids.contains(&t.conversation_id))
         .collect()
+}
+
+/// Return `true` if either the per-conversation store directory or a legacy
+/// monolithic file exists at `path`.
+pub fn store_exists(path: &Path) -> bool {
+    store_dir(path).is_dir() || path.is_file()
+}
+
+fn truncate_preview(text: &str, max_chars: usize) -> String {
+    let single_line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.chars().count() <= max_chars {
+        return single_line;
+    }
+    let keep = max_chars.saturating_sub(3);
+    let prefix: String = single_line.chars().take(keep).collect();
+    format!("{prefix}...")
+}
+
+/// List saved conversation threads ordered by most recent activity first.
+///
+/// When `query` is provided, matches threads where any turn's user prompt,
+/// assistant reply, or system prompt contains `query` (case-insensitive).
+pub fn list_conversations(
+    path: &Path,
+    query: Option<&str>,
+    limit: Option<usize>,
+) -> Result<ConversationList> {
+    let exists = store_exists(path);
+    let turns = load_turns(path)?;
+    let needle = query
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(str::to_lowercase);
+
+    struct ThreadAcc {
+        last_index: usize,
+        updated_at: String,
+        turns: usize,
+        provider: String,
+        model: String,
+        first_user: String,
+        matched: bool,
+    }
+
+    let mut threads: HashMap<String, ThreadAcc> = HashMap::new();
+    for (idx, turn) in turns.into_iter().enumerate() {
+        let turn_matches = needle.as_deref().is_none_or(|q| {
+            turn.user.to_lowercase().contains(q)
+                || turn.assistant.to_lowercase().contains(q)
+                || turn
+                    .system
+                    .as_deref()
+                    .is_some_and(|s| s.to_lowercase().contains(q))
+        });
+        threads
+            .entry(turn.conversation_id)
+            .and_modify(|acc| {
+                acc.last_index = idx;
+                acc.updated_at = turn.timestamp.clone();
+                acc.turns += 1;
+                acc.provider = turn.provider.clone();
+                acc.model = turn.model.clone();
+                if acc.first_user.trim().is_empty() && !turn.user.trim().is_empty() {
+                    acc.first_user = turn.user.clone();
+                }
+                acc.matched |= turn_matches;
+            })
+            .or_insert_with(|| ThreadAcc {
+                last_index: idx,
+                updated_at: turn.timestamp,
+                turns: 1,
+                provider: turn.provider,
+                model: turn.model,
+                first_user: turn.user,
+                matched: turn_matches,
+            });
+    }
+
+    let total_conversations = threads.len();
+    let mut ordered: Vec<(usize, ConversationSummary)> = threads
+        .into_iter()
+        .filter(|(_, acc)| acc.matched)
+        .map(|(conversation_id, acc)| {
+            (
+                acc.last_index,
+                ConversationSummary {
+                    conversation_id,
+                    updated_at: acc.updated_at,
+                    turns: acc.turns,
+                    provider: acc.provider,
+                    model: acc.model,
+                    preview: truncate_preview(&acc.first_user, PREVIEW_MAX_CHARS),
+                },
+            )
+        })
+        .collect();
+    ordered.sort_by_key(|a| std::cmp::Reverse(a.0));
+    if let Some(n) = limit {
+        ordered.truncate(n);
+    }
+
+    Ok(ConversationList {
+        exists,
+        total_conversations,
+        conversations: ordered.into_iter().map(|(_, s)| s).collect(),
+    })
+}
+
+/// Return all turns of a saved conversation in chronological order.
+///
+/// Pass either `id = Some(...)` or `last = true`. Returns [`UsageError`] (exit
+/// code 2) when neither or both are specified, when `id` is empty or unknown,
+/// or when `--last` is requested on an empty store.
+pub fn get_conversation(
+    path: &Path,
+    id: Option<&str>,
+    last: bool,
+) -> Result<(String, Vec<ConversationTurn>)> {
+    if last && id.is_some() {
+        return Err(UsageError::new("cannot combine a conversation ID with --last").into());
+    }
+    if !last && id.is_none() {
+        return Err(UsageError::new("specify a conversation ID or --last").into());
+    }
+    let turns = load_turns(path)?;
+    let target_id = if let Some(raw_id) = id {
+        let trimmed = raw_id.trim();
+        if trimmed.is_empty() {
+            return Err(UsageError::new("conversation id cannot be empty").into());
+        }
+        trimmed.to_string()
+    } else {
+        match turns.last() {
+            Some(turn) => turn.conversation_id.clone(),
+            None => {
+                return Err(UsageError::new(
+                    "no saved conversations (run `mercury gen` with `history = true` first)",
+                )
+                .into());
+            }
+        }
+    };
+
+    let matched: Vec<ConversationTurn> = turns
+        .into_iter()
+        .filter(|t| t.conversation_id == target_id)
+        .collect();
+    if matched.is_empty() {
+        return Err(UsageError::new(format!("unknown conversation id `{target_id}`")).into());
+    }
+    Ok((target_id, matched))
+}
+
+/// Remove all turns matching `id` from the conversation store, updating
+/// `index.json` atomically with `0o600` Unix permissions. Returns the number
+/// of removed turns, or a [`UsageError`] (exit code 2) if `id` is empty or
+/// does not exist.
+pub async fn delete_conversation(path: &Path, id: &str) -> Result<usize> {
+    let target_id = id.trim().to_string();
+    if target_id.is_empty() {
+        return Err(UsageError::new("conversation id cannot be empty").into());
+    }
+    if !store_exists(path) {
+        return Err(UsageError::new(format!("unknown conversation id `{target_id}`")).into());
+    }
+
+    let store = store_dir(path);
+    let _lock = acquire_store_lock(&store).await?;
+
+    let path_buf = path.to_path_buf();
+    let (removed, dir, index_json, migrated) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let dir = store_dir(&path_buf);
+        let migrated = migrate_legacy_sync(&path_buf, &dir)?;
+        let (mut order, did_migrate) = match migrated {
+            Some((o, _)) => (o, true),
+            None => (load_index(&dir)?.0, false),
+        };
+        let conv_file = dir.join(conversation_file_name(&target_id));
+        let turns = read_turns_file(&conv_file)?;
+        let before = turns.len();
+        let remaining: Vec<ConversationTurn> = turns
+            .into_iter()
+            .filter(|t| t.conversation_id != target_id)
+            .collect();
+        let removed = before - remaining.len();
+        if removed == 0 {
+            return Err(UsageError::new(format!("unknown conversation id `{target_id}`")).into());
+        }
+        if remaining.is_empty() {
+            match fs::remove_file(&conv_file) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("removing conversation file {}", conv_file.display())
+                    });
+                }
+            }
+        } else {
+            let mut file = open_private_file(&conv_file, false)?;
+            for entry in &remaining {
+                writeln!(file, "{}", serde_json::to_string(entry)?)?;
+            }
+            file.flush()?;
+        }
+        order.retain(|cid| cid != &target_id);
+        let index_json = serde_json::to_string(&ConversationIndex { order })?;
+        Ok((removed, dir, index_json, did_migrate))
+    })
+    .await
+    .context("conversation delete task failed")??;
+
+    ops::write_atomic_private(&dir.join(INDEX_FILE), &index_json)
+        .await
+        .with_context(|| format!("writing conversation index in {}", dir.display()))?;
+    if migrated {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    Ok(removed)
+}
+
+/// Delete the conversation store directory and any legacy monolithic file
+/// cleanly; returns `Ok(false)` when neither exists.
+pub fn clear_conversations(path: &Path) -> Result<bool> {
+    let mut removed = false;
+    let dir = store_dir(path);
+    if dir.is_dir() {
+        fs::remove_dir_all(&dir)
+            .with_context(|| format!("removing conversations directory {}", dir.display()))?;
+        removed = true;
+    }
+    if dir != path {
+        match fs::remove_file(path) {
+            Ok(()) => removed = true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("removing conversations file {}", path.display()))
+            }
+        }
+    }
+    Ok(removed)
 }
 
 fn store_lock_path(dir: &Path) -> Result<PathBuf> {
@@ -761,6 +1025,126 @@ mod tests {
                 & 0o777;
             assert_eq!(lock_mode, 0o600);
         }
+    }
+
+    #[tokio::test]
+    async fn list_show_delete_and_clear_conversations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conversations.jsonl");
+
+        // Empty / missing store
+        let empty = list_conversations(&path, None, None).unwrap();
+        assert!(!empty.exists);
+        assert_eq!(empty.total_conversations, 0);
+        assert!(empty.conversations.is_empty());
+        assert!(!clear_conversations(&path).unwrap());
+        assert!(get_conversation(&path, None, true)
+            .unwrap_err()
+            .is::<UsageError>());
+        assert!(delete_conversation(&path, "missing")
+            .await
+            .unwrap_err()
+            .is::<UsageError>());
+
+        // Save 3 turns across 2 threads; c1 is continued last so it becomes most recent.
+        let mut t1 = sample_turn("c1", "First   line\nsecond line prompt", "First reply");
+        t1.system = Some("Be concise".into());
+        save_turn(&path, t1, &[], MAX_CONVERSATIONS).await.unwrap();
+        save_turn(
+            &path,
+            sample_turn("c2", "Alpha topic", "Contains Needle response"),
+            &[],
+            MAX_CONVERSATIONS,
+        )
+        .await
+        .unwrap();
+        save_turn(
+            &path,
+            sample_turn("c1", "Follow-up prompt", "Second reply"),
+            &[],
+            MAX_CONVERSATIONS,
+        )
+        .await
+        .unwrap();
+
+        // List: c1 first (2 turns), then c2 (1 turn)
+        let listed = list_conversations(&path, None, None).unwrap();
+        assert!(listed.exists);
+        assert_eq!(listed.total_conversations, 2);
+        assert_eq!(listed.conversations.len(), 2);
+        assert_eq!(listed.conversations[0].conversation_id, "c1");
+        assert_eq!(listed.conversations[0].turns, 2);
+        assert_eq!(
+            listed.conversations[0].preview,
+            "First line second line prompt"
+        );
+        assert_eq!(listed.conversations[1].conversation_id, "c2");
+        assert_eq!(listed.conversations[1].turns, 1);
+
+        // Limit & query filtering (matches assistant text case-insensitively)
+        let limited = list_conversations(&path, None, Some(1)).unwrap();
+        assert_eq!(limited.conversations.len(), 1);
+        assert_eq!(limited.conversations[0].conversation_id, "c1");
+
+        let queried = list_conversations(&path, Some("needle"), None).unwrap();
+        assert_eq!(queried.conversations.len(), 1);
+        assert_eq!(queried.conversations[0].conversation_id, "c2");
+
+        // Show --last and show <id>
+        let (last_id, last_turns) = get_conversation(&path, None, true).unwrap();
+        assert_eq!(last_id, "c1");
+        assert_eq!(last_turns.len(), 2);
+        assert_eq!(last_turns[0].system.as_deref(), Some("Be concise"));
+        assert_eq!(last_turns[1].user, "Follow-up prompt");
+
+        let (c2_id, c2_turns) = get_conversation(&path, Some("c2"), false).unwrap();
+        assert_eq!(c2_id, "c2");
+        assert_eq!(c2_turns.len(), 1);
+
+        // Delete c1 preserves c2 and 0o600 permissions
+        let removed = delete_conversation(&path, "c1").await.unwrap();
+        assert_eq!(removed, 2);
+        assert!(!conversation_file_path(&path, "c1").exists());
+        assert!(conversation_file_path(&path, "c2").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let idx_mode = fs::metadata(store_dir(&path).join(INDEX_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(idx_mode, 0o600);
+            let c2_mode = fs::metadata(conversation_file_path(&path, "c2"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(c2_mode, 0o600);
+        }
+        let after_del = list_conversations(&path, None, None).unwrap();
+        assert_eq!(after_del.conversations.len(), 1);
+        assert_eq!(after_del.conversations[0].conversation_id, "c2");
+
+        // Deleting c1 again -> UsageError
+        assert!(delete_conversation(&path, "c1")
+            .await
+            .unwrap_err()
+            .is::<UsageError>());
+
+        // Clear removes store and is idempotent
+        assert!(clear_conversations(&path).unwrap());
+        assert!(!store_exists(&path));
+        assert!(!clear_conversations(&path).unwrap());
+    }
+
+    #[test]
+    fn truncate_preview_handles_multibyte_and_whitespace() {
+        let long = "héllo   wörld\n".repeat(10);
+        let p = truncate_preview(&long, 20);
+        assert_eq!(p.chars().count(), 20);
+        assert!(p.ends_with("..."));
+        assert!(!p.contains('\n'));
     }
 
     #[tokio::test]
