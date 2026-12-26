@@ -421,7 +421,7 @@ impl Completion {
     }
     pub fn tokens_per_sec(&self) -> Option<f64> {
         (self.latency_ms > 0 && self.usage.completion_tokens > 0)
-            .then(|| self.usage.completion_tokens as f64 * 1000.0 / self.latency_ms as f64)
+            .then_some(self.usage.completion_tokens as f64 * 1000.0 / self.latency_ms as f64)
     }
 }
 
@@ -2286,16 +2286,13 @@ impl Client {
         let bytes = resp.bytes().await.map_err(|e| ProviderError::Malformed {
             provider: name.into(),
             base_url: crate::config::redact_url(&provider.base_url),
-            detail: redact_secret(
-                collapse_whitespace(&e.without_url().to_string()),
-                api_key.as_deref(),
-            ),
+            detail: redact_secrets(collapse_whitespace(&e.without_url().to_string()), &secrets),
         })?;
         let parsed: ModelsResponse =
             serde_json::from_slice(&bytes).map_err(|e| ProviderError::Malformed {
                 provider: name.into(),
                 base_url: crate::config::redact_url(&provider.base_url),
-                detail: redact_secret(format!("invalid /models response: {e}"), api_key.as_deref()),
+                detail: redact_secrets(format!("invalid /models response: {e}"), &secrets),
             })?;
         let mut models: Vec<String> = parsed
             .data
@@ -4740,6 +4737,28 @@ mod tests {
         let pbad = stub_provider(&url_bad);
         let err_bad = client.list_models("pbad", &pbad).await.unwrap_err();
         assert!(matches!(err_bad, ProviderError::Malformed { .. }));
+
+        let (url_hdr_secret, _) =
+            start_models_server(200, r#"{"data":"x-custom-secret-hdr-9876"}"#);
+        let mut p_hdr = stub_provider(&url_hdr_secret);
+        p_hdr
+            .headers
+            .insert("X-API-Token".into(), "x-custom-secret-hdr-9876".into());
+        let err_hdr = client.list_models("phdr", &p_hdr).await.unwrap_err();
+        assert!(matches!(err_hdr, ProviderError::Malformed { .. }));
+        let err_hdr_msg = err_hdr.to_string();
+        assert!(
+            !err_hdr_msg.contains("x-custom-secret-hdr-9876"),
+            "custom secret header leaked in malformed /models error: {err_hdr_msg}"
+        );
+        assert!(
+            err_hdr_msg.contains("[REDACTED]"),
+            "expected [REDACTED] marker in malformed /models error: {err_hdr_msg}"
+        );
+        let info = crate::ErrorInfo::from_provider(&err_hdr);
+        assert_eq!(info.error_code, "malformed_response");
+        assert!(!info.retryable);
+        assert_eq!(info.http_status, None);
     }
 
     #[tokio::test]

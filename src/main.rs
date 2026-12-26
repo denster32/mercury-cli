@@ -2012,7 +2012,19 @@ enum ProviderModelsStatus {
     },
     Error {
         detail: String,
+        info: ErrorInfo,
     },
+}
+
+fn attach_error_info_fields(row: &mut Value, info: &ErrorInfo) {
+    row["error_code"] = json!(info.error_code);
+    row["retryable"] = json!(info.retryable);
+    if let Some(http_status) = info.http_status {
+        row["http_status"] = json!(http_status);
+    }
+    if let Some(retry_after_ms) = info.retry_after_ms {
+        row["retry_after_ms"] = json!(retry_after_ms);
+    }
 }
 
 fn matches_model_queries(model_id: &str, queries: &[String]) -> bool {
@@ -2049,6 +2061,7 @@ async fn probe_provider_models(
                         latency_ms: list.latency_ms,
                     },
                     Err(e) => ProviderModelsStatus::Error {
+                        info: ErrorInfo::from_provider(&e),
                         detail: e.to_string(),
                     },
                 }
@@ -2060,8 +2073,14 @@ async fn probe_provider_models(
 }
 
 fn format_live_models_summary(models: &[String], configured_model: &str) -> String {
+    let configured_available = models.iter().any(|id| id == configured_model);
+    let missing_note = if configured_available {
+        String::new()
+    } else {
+        format!("  [configured `{configured_model}` not listed]")
+    };
     if models.is_empty() {
-        return "(none)".to_string();
+        return format!("(none){missing_note}");
     }
     const MAX_PREVIEW: usize = 5;
     let preview: Vec<String> = models
@@ -2077,13 +2096,13 @@ fn format_live_models_summary(models: &[String], configured_model: &str) -> Stri
         .collect();
     if models.len() > MAX_PREVIEW {
         format!(
-            "{} (+{} more; {} total)",
+            "{} (+{} more; {} total){missing_note}",
             preview.join(", "),
             models.len() - MAX_PREVIEW,
             models.len()
         )
     } else {
-        preview.join(", ")
+        format!("{}{missing_note}", preview.join(", "))
     }
 }
 
@@ -2103,6 +2122,20 @@ async fn run_providers(ctx: &Ctx, with_models: bool) -> Result<u8> {
             .collect()
     } else {
         std::collections::BTreeMap::new()
+    };
+    let mut ok_count = 0usize;
+    let mut error_count = 0usize;
+    for status in live_results.values() {
+        match status {
+            ProviderModelsStatus::Ok { .. } => ok_count += 1,
+            ProviderModelsStatus::Error { .. } => error_count += 1,
+            ProviderModelsStatus::Unready { .. } => {}
+        }
+    }
+    let overall_ok = if with_models {
+        ok_count > 0 && error_count == 0
+    } else {
+        true
     };
 
     let rows: Vec<Value> = ctx
@@ -2149,12 +2182,13 @@ async fn run_providers(ctx: &Ctx, with_models: bool) -> Result<u8> {
                         row["live_models"] = json!([]);
                         row["models_detail"] = json!(detail);
                     }
-                    ProviderModelsStatus::Error { detail } => {
+                    ProviderModelsStatus::Error { detail, info } => {
                         row["models_status"] = json!("error");
                         row["configured_model_available"] = json!(false);
                         row["live_models"] = json!([]);
                         row["models_error"] = json!(detail);
                         row["models_detail"] = json!(detail);
+                        attach_error_info_fields(&mut row, info);
                     }
                 }
             }
@@ -2165,7 +2199,7 @@ async fn run_providers(ctx: &Ctx, with_models: bool) -> Result<u8> {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
-                "ok": true,
+                "ok": overall_ok,
                 "default": ctx.cfg.default,
                 "fallback": ctx.cfg.fallback,
                 "providers": rows
@@ -2267,7 +2301,7 @@ async fn run_providers(ctx: &Ctx, with_models: bool) -> Result<u8> {
                             format_live_models_summary(models, &p.model)
                         );
                     }
-                    ProviderModelsStatus::Error { detail } => {
+                    ProviderModelsStatus::Error { detail, .. } => {
                         println!("{:<12} models: error ({detail})", "");
                     }
                     ProviderModelsStatus::Unready { .. } => {}
@@ -2275,7 +2309,13 @@ async fn run_providers(ctx: &Ctx, with_models: bool) -> Result<u8> {
             }
         }
     }
-    Ok(exit::OK)
+    Ok(if !with_models || overall_ok {
+        exit::OK
+    } else if ok_count > 0 {
+        exit::PARTIAL
+    } else {
+        exit::ERROR
+    })
 }
 
 async fn run_models(ctx: &Ctx, queries: &[String]) -> Result<u8> {
@@ -2346,13 +2386,14 @@ async fn run_models(ctx: &Ctx, queries: &[String]) -> Result<u8> {
                     println!("{name} ({status}): {detail}");
                 }
             }
-            ProviderModelsStatus::Error { detail } => {
+            ProviderModelsStatus::Error { detail, info } => {
                 error_count += 1;
                 row["status"] = json!("error");
                 row["configured_model_available"] = json!(false);
                 row["models"] = json!([]);
                 row["error"] = json!(detail);
                 row["detail"] = json!(detail);
+                attach_error_info_fields(&mut row, &info);
                 if !ctx.g.json {
                     println!("{name} (error): {detail}");
                 }
@@ -6042,5 +6083,38 @@ mod tests {
             "meta-llama/Llama-3.1-8B",
             &["llama".into(), "70b".into()]
         ));
+    }
+
+    #[test]
+    fn format_live_models_summary_warns_only_when_configured_model_is_absent() {
+        assert_eq!(
+            format_live_models_summary(&[], "missing-model"),
+            "(none)  [configured `missing-model` not listed]"
+        );
+
+        let short: Vec<String> = vec!["alpha".into(), "beta".into()];
+        assert_eq!(format_live_models_summary(&short, "beta"), "alpha, beta*");
+        assert_eq!(
+            format_live_models_summary(&short, "gamma"),
+            "alpha, beta  [configured `gamma` not listed]"
+        );
+
+        let long: Vec<String> = vec![
+            "m1".into(),
+            "m2".into(),
+            "m3".into(),
+            "m4".into(),
+            "m5".into(),
+            "m6".into(),
+            "z-configured".into(),
+        ];
+        assert_eq!(
+            format_live_models_summary(&long, "z-configured"),
+            "m1, m2, m3, m4, m5 (+2 more; 7 total)"
+        );
+        assert_eq!(
+            format_live_models_summary(&long, "absent-model"),
+            "m1, m2, m3, m4, m5 (+2 more; 7 total)  [configured `absent-model` not listed]"
+        );
     }
 }
