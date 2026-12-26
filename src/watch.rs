@@ -255,6 +255,8 @@ mod tests {
                 original: None,
             }],
             verify: None,
+            commit: None,
+            error: None,
             usage: Usage::default(),
             wall_ms: 1,
             undo_saved: false,

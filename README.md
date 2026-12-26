@@ -23,7 +23,7 @@ mercury edit src/**/*.rs -i "replace log::info! with tracing::info!" --verify "c
 
 - **Diffusion first, never locked in.** Any OpenAI-compatible `/chat/completions` endpoint works. Built-in presets: a local diffusion LLM (LLaDA 2.1 via SGLang), hosted LLaDA 2.1 on ZenMux, and a cheap autoregressive fallback on OpenRouter. `auto` tries them in order.
 - **Built for agents.** Non-interactive, `--json` everywhere, stdin input, documented exit codes, and an **MCP server** (`mercury mcp`) so agents get native `mercury_edit` / `mercury_fill` / `mercury_generate` / `mercury_batch` / `mercury_undo` tools.
-- **Safe by default.** Shows diffs unless you pass `--write` (or `--confirm` to review and approve each file interactively). `--verify CMD` rolls back *every* file if the check fails. `--write` and `gen --output` runs save pre-write undo snapshots (`mercury undo` restores overwritten files and removes newly created ones; opt out with `--no-undo`), and `--require-clean-git` protects uncommitted git work. Truncated or empty model output is never applied. Writes are atomic.
+- **Safe by default.** Shows diffs unless you pass `--write` (or `--confirm` to review and approve each file interactively). `--verify CMD` rolls back *every* file if the check fails. `--write` and `gen --output` runs save pre-write undo snapshots (`mercury undo` restores overwritten files and removes newly created ones; opt out with `--no-undo`), `--require-clean-git` protects uncommitted git work, and opt-in `--auto-commit` stages and commits only the files written by Mercury after verified writes. Truncated or empty model output is never applied. Writes are atomic.
 - **Cost-aware.** Each call reports tokens, latency, tokens/sec and USD cost; `--max-cost` caps spend for an invocation.
 
 ## Install
@@ -72,20 +72,22 @@ mercury edit "src/**/*.rs" -i "replace log::info! with tracing::info!" --write  
 mercury edit big.py --lines 120:180 -i "add type hints"            # rewrite only a line range
 mercury edit src/*.rs --symbol parse_config -i "return Result"     # target a symbol block across files
 mercury edit src/*.rs --regex "struct Config\s*\{[^}]*\}" -i "..." # target a unique regex match
-mercury edit src/*.rs -i "..." --max-tokens 1024 --verify "cargo test -q"  # auto-rollback on failure (--verify-timeout SECS, default 600; --verify-retries N, 0-5 bounded repair loop; --no-edit-guards for intentional large deletions; --require-clean-git refuses dirty git targets; --no-undo skips undo snapshots)
-mercury edit handler.go -i "..." -c types.go -c "pkg/models/**/*.go"       # read-only context files, directories, or globs (--context; add --include-ignored to include .gitignore'd/hidden files)
-mercury edit src/*.rs -i "..." --system "Use anyhow::Context for IO errors" # extra per-call system rule (--no-instructions skips config rules)
+mercury edit src/*.rs -i "..." --max-tokens 1024 --verify "cargo test -q"  # auto-rollback on failure (--verify-timeout SECS, default 600; --verify-retries N, 0-5 bounded repair loop; --no-edit-guards for intentional large deletions; --require-clean-git refuses dirty git targets; --auto-commit / --no-auto-commit / --commit-message MSG commit only written files after verified writes; --no-undo skips undo snapshots)
+mercury edit handler.go -i "..." -c types.go -c "pkg/models/**/*.go"       # read-only context files, directories, globs, or HTTP(S) URLs (--context; HTML stripped, 512 KiB cap, SSRF-guarded; add --include-ignored for .gitignore'd/hidden files)
+mercury edit src/*.rs -i "..." --system "Use anyhow::Context for IO errors" # extra per-call system rule (--system-file PATH loads from a file; --no-instructions skips config rules)
+mercury edit src/*.rs --instruction-file refactor.txt --confirm             # load multi-line instructions from a UTF-8 file (works with --confirm and stdin target `-`)
 cat src/lib.rs | mercury edit - --filename src/lib.rs -i "add error check"  # stdin filter mode: writes edited code to stdout (stats on stderr)
 
 # Fill: put one or more `MERCURY:FILL <hint>` lines across files, directories, or globs and fill them in parallel (directories/globs skip unmarked files).
 mercury fill src/parse.rs src/format.rs --write
 mercury fill src/ --write
-mercury fill app.py --hint "validate the payload and raise ValueError" -c types.py --verify "pytest -q"
+mercury fill app.py --hint "validate the payload and raise ValueError" -c types.py --verify "pytest -q"  # or --instruction-file PATH and --system-file PATH
 mercury fill --watch --write --interval-ms 400 src/                 # poll for saves with MERCURY:FILL (defaults to `.`; NDJSON with --json; Ctrl+C to stop)
 cat src/lib.rs | mercury fill - --filename src/lib.rs                      # stdin filter mode: writes filled code to stdout
 
-# Gen: free-form generation (prompt from the argument or stdin).
+# Gen: free-form generation (prompt from the argument, --prompt-file, or stdin).
 mercury gen --schema user_fixtures.schema.json -o fixtures.json "20 realistic JSON user fixtures with name, email, signup_date"  # structured JSON written atomically (-o/--output; honors --require-clean-git and --no-undo; records an undo snapshot by default)
+mercury gen --prompt-file prompt.txt --system-file system.txt              # load prompt and system prompt from UTF-8 files (still appends piped stdin)
 git diff | mercury gen "write a conventional commit message for this diff"
 mercury gen --code "a Rust fn that parses ISO-8601 durations" -c src/time.rs --no-instructions
 mercury gen --stream "explain this stack trace" < trace.txt        # print tokens as they arrive (incompatible with --code, --schema, --json, --output, --dry-run)
@@ -111,7 +113,7 @@ mercury config unset --project max_cost_usd                        # remove a se
 mercury bench --runs 3                                             # probe latency, throughput, cost, and quality
 mercury logs -n 10                                                 # inspect recent JSONL request logs (--since 24h, --status ok|error, --source cli|mcp, --query TEXT, -r/--response, -x/--extract, --stats, --json, path, clear)
 mercury keys set zenmux                                            # save an API key in 0o600 ~/.config/mercury/keys.json (hidden prompt or piped stdin; also list, remove, path)
-mercury cache stats                                                # inspect or clear the opt-in disk response cache (stats, path, clear; supports --json)
+mercury cache stats                                                # inspect, prune expired/invalid entries, or clear the opt-in disk response cache (stats, prune, clear, path; supports --json)
 mercury completions zsh                                            # generate shell completions (bash, zsh, fish, powershell, elvish)
 
 # Agents: run as an MCP tool server (add --dry-run for read-only preview mode).
@@ -119,7 +121,7 @@ mercury mcp
 mercury mcp --dry-run                                              # force dry-run previews for every MCP tool call
 ```
 
-Global flags can be passed before or after a subcommand, and each subcommand's `--help` and shell completions advertise only the flags it honors (explicitly passing an unsupported flag exits with code `2`, while ambient environment variables such as `MERCURY_PROVIDER` or `MERCURY_VERBOSE` do not fail unrelated subcommands): `--provider`, `--model`, `--profile` (`MERCURY_PROFILE`), `--config`, `--json` (pretty-printed success and error envelopes on all commands except `chat`, `completions`, `gen --stream`, and `mcp`), `-q/--quiet` (suppresses non-error status lines, `verify passed`, `doctor` config headers/hints, and `init` next steps while keeping errors), `-v/--verbose` (`MERCURY_VERBOSE`, redacted HTTP diagnostics on stderr; conflicts with `--quiet`), `-j/--concurrency` (also bounds `doctor`, `bench`, and `undo`), `-t/--temperature`, `--max-cost`, `--color` (`auto|always|never`, respects `NO_COLOR`; applies to `edit`, `fill`, and `init --dry-run` diffs), `--dry-run` (pre-flight preview on `gen`, `edit`, `fill`, `batch`, `mcp`, `undo`, and `init` without calling a model or modifying files), `--no-log` (`MERCURY_NO_LOG=1`, skip writing to the JSONL request log for this invocation), `--no-progress` (disable live ANSI stderr progress updates on TTY `edit`/`fill`/`batch` runs; also suppressed automatically under non-TTY, `--quiet`, `--json`, and `--verbose`), `--cache` (`MERCURY_CACHE=1`, reuse cached completions on disk for identical requests with zero billed cost), `--no-cache` (bypass the disk response cache for this invocation, overriding `MERCURY_CACHE` and config), and `--extra KEY=VALUE` (adds a field to the request body, e.g. diffusion sampler knobs like `--extra steps=32`). `--verify` (on `edit`, `fill`, and `batch`) also accepts `--verify-timeout` (default `600` seconds) and opt-in `--verify-retries N` (default `0`, max `5`, requires `--verify`) to feed failing verification output back to the model in a bounded repair loop before rolling back.
+Global flags can be passed before or after a subcommand, and each subcommand's `--help` and shell completions advertise only the flags it honors (explicitly passing an unsupported flag exits with code `2`, while ambient environment variables such as `MERCURY_PROVIDER` or `MERCURY_VERBOSE` do not fail unrelated subcommands): `--provider`, `--model`, `--profile` (`MERCURY_PROFILE`), `--config`, `--json` (pretty-printed success and error envelopes on all commands except `chat`, `completions`, `gen --stream`, and `mcp`), `-q/--quiet` (suppresses non-error status lines, `verify passed`, `doctor` config headers/hints, and `init` next steps while keeping errors), `-v/--verbose` (`MERCURY_VERBOSE`, redacted HTTP diagnostics on stderr; conflicts with `--quiet`), `-j/--concurrency` (also bounds `doctor`, `bench`, and `undo`), `-t/--temperature`, `--max-cost`, `--color` (`auto|always|never`, respects `NO_COLOR`; applies to `edit`, `fill`, and `init --dry-run` diffs), `--dry-run` (pre-flight preview on `gen`, `edit`, `fill`, `batch`, `mcp`, `undo`, and `init` without calling a model or modifying files), `--no-log` (`MERCURY_NO_LOG=1`, skip writing to the JSONL request log for this invocation), `--no-progress` (disable live ANSI stderr progress updates on TTY `edit`/`fill`/`batch` runs; also suppressed automatically under non-TTY, `--quiet`, `--json`, and `--verbose`), `--cache` (`MERCURY_CACHE=1`, reuse cached completions on disk for identical requests with zero billed cost), `--no-cache` (bypass the disk response cache for this invocation, overriding `MERCURY_CACHE` and config), and `--extra KEY=VALUE` (adds a field to the request body, e.g. diffusion sampler knobs like `--extra steps=32`). `--verify` (on `edit`, `fill`, and `batch`) also accepts `--verify-timeout` (default `600` seconds) and opt-in `--verify-retries N` (default `0`, max `5`, requires `--verify`) to feed failing verification output back to the model in a bounded, scope-preserving repair loop before rolling back—compatible with `--confirm` (prompts before applying each repair diff on approved files, rolling back with `stop_reason=user_declined` if declined) and reporting `retries_used`, `stop_reason`, and `repair_errors` on stderr and in `--json` `verify` output when enabled.
 
 ### Batch file format
 
@@ -213,6 +215,7 @@ fallback = ["local", "zenmux", "openrouter"]
 concurrency = 8
 max_cost_usd = 0.50
 require_clean_git = false                 # refuse --write and gen --output if target files have uncommitted/untracked git changes
+auto_commit = false                       # stage and commit only written files after verified writes (--auto-commit / --no-auto-commit)
 undo = true                               # save pre-write undo snapshots under $XDG_STATE_HOME/mercury/undo/ (supports restoring overwrites and removing newly created gen --output files)
 instructions = "Use anyhow::Context for IO errors."  # optional inline project rules
 instructions_file = "CONVENTIONS.md"                 # optional file (`~/` or resolved relative to this config)
