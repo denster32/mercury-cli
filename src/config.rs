@@ -14,7 +14,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::keys::KeySource;
-use crate::UsageError;
+use crate::{ProviderNotConfiguredError, UsageError};
 
 /// One OpenAI-compatible endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -917,11 +917,8 @@ pub fn default_log_path() -> Option<PathBuf> {
 /// `XDG_STATE_HOME`, or `$HOME/.local/state/mercury/conversations.jsonl`
 /// (`%USERPROFILE%` on Windows).
 pub fn default_conversations_path() -> Option<PathBuf> {
-    if let Ok(p) = env::var("MERCURY_CONVERSATIONS_FILE") {
-        let trimmed = p.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
+    if let Some(p) = non_empty_env("MERCURY_CONVERSATIONS_FILE") {
+        return Some(PathBuf::from(p));
     }
     default_state_dir().map(|dir| dir.join("conversations.jsonl"))
 }
@@ -929,15 +926,12 @@ pub fn default_conversations_path() -> Option<PathBuf> {
 /// Resolve the effective JSONL conversation store path, expanding leading `~/`
 /// on `MERCURY_CONVERSATIONS_FILE`.
 pub fn resolve_conversations_path() -> Result<Option<PathBuf>> {
-    if let Ok(p) = env::var("MERCURY_CONVERSATIONS_FILE") {
-        let trimmed = p.trim();
-        if !trimmed.is_empty() {
-            return Ok(Some(resolve_config_path(
-                trimmed,
-                None,
-                "MERCURY_CONVERSATIONS_FILE",
-            )?));
-        }
+    if let Some(p) = non_empty_env("MERCURY_CONVERSATIONS_FILE") {
+        return Ok(Some(resolve_config_path(
+            &p,
+            None,
+            "MERCURY_CONVERSATIONS_FILE",
+        )?));
     }
     Ok(default_state_dir().map(|dir| dir.join("conversations.jsonl")))
 }
@@ -946,20 +940,33 @@ pub fn resolve_conversations_path() -> Result<Option<PathBuf>> {
 /// `XDG_CACHE_HOME`, or `$HOME/.cache/mercury/responses`
 /// (`%USERPROFILE%\.cache\mercury\responses` on Windows).
 pub fn default_cache_dir() -> Option<PathBuf> {
-    if let Ok(p) = env::var("MERCURY_CACHE_DIR") {
-        let trimmed = p.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
+    if let Some(p) = non_empty_env("MERCURY_CACHE_DIR") {
+        return Some(PathBuf::from(p));
     }
-    if let Ok(xdg) = env::var("XDG_CACHE_HOME") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed).join("mercury").join("responses"));
-        }
+    if let Some(xdg) = non_empty_env("XDG_CACHE_HOME") {
+        return Some(PathBuf::from(xdg).join("mercury").join("responses"));
     }
     let home = home_dir()?;
     Some(home.join(".cache").join("mercury").join("responses"))
+}
+
+fn resolve_path_with_override(
+    env_var: &str,
+    configured: Option<&Path>,
+    config_label: &str,
+    default: impl FnOnce() -> Option<PathBuf>,
+) -> Result<Option<PathBuf>> {
+    if let Some(p) = non_empty_env(env_var) {
+        return Ok(Some(resolve_config_path(&p, None, env_var)?));
+    }
+    if let Some(p) = configured {
+        let raw = p.to_string_lossy();
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(resolve_config_path(trimmed, None, config_label)?));
+        }
+    }
+    Ok(default())
 }
 
 pub fn find_project_config(start: &Path) -> Option<PathBuf> {
@@ -1428,47 +1435,23 @@ impl Config {
 
     /// Resolve the effective JSONL log path: `MERCURY_LOG_FILE` > `[logging].path` > default state path.
     pub fn resolve_log_path(&self) -> Result<Option<PathBuf>> {
-        if let Ok(p) = env::var("MERCURY_LOG_FILE") {
-            let trimmed = p.trim();
-            if !trimmed.is_empty() {
-                return Ok(Some(resolve_config_path(
-                    trimmed,
-                    None,
-                    "MERCURY_LOG_FILE",
-                )?));
-            }
-        }
-        if let Some(p) = &self.logging.path {
-            let raw = p.to_string_lossy();
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                return Ok(Some(resolve_config_path(trimmed, None, "[logging].path")?));
-            }
-        }
-        Ok(default_log_path())
+        resolve_path_with_override(
+            "MERCURY_LOG_FILE",
+            self.logging.path.as_deref(),
+            "[logging].path",
+            default_log_path,
+        )
     }
 
     /// Resolve the effective response cache directory:
     /// `MERCURY_CACHE_DIR` > `[cache].dir` > `$XDG_CACHE_HOME/mercury/responses` > `$HOME/.cache/mercury/responses`.
     pub fn resolve_cache_dir(&self) -> Result<Option<PathBuf>> {
-        if let Ok(p) = env::var("MERCURY_CACHE_DIR") {
-            let trimmed = p.trim();
-            if !trimmed.is_empty() {
-                return Ok(Some(resolve_config_path(
-                    trimmed,
-                    None,
-                    "MERCURY_CACHE_DIR",
-                )?));
-            }
-        }
-        if let Some(p) = &self.cache.dir {
-            let raw = p.to_string_lossy();
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                return Ok(Some(resolve_config_path(trimmed, None, "[cache].dir")?));
-            }
-        }
-        Ok(default_cache_dir())
+        resolve_path_with_override(
+            "MERCURY_CACHE_DIR",
+            self.cache.dir.as_deref(),
+            "[cache].dir",
+            default_cache_dir,
+        )
     }
 
     pub fn is_local_configured(&self) -> bool {
@@ -1540,10 +1523,11 @@ impl Config {
         if name != "auto" {
             let p = self.get_provider(name)?;
             if !p.is_ready() {
-                bail!(
+                return Err(ProviderNotConfiguredError::new(format!(
                     "provider `{name}` needs ${} to be set (or run `mercury keys set {name}`)",
                     p.api_key_env.as_deref().unwrap_or("?")
-                );
+                ))
+                .into());
             }
             return Ok(vec![(name.to_string(), p.clone())]);
         }
@@ -1558,12 +1542,13 @@ impl Config {
             .filter(|(_, p)| p.is_ready())
             .collect();
         if list.is_empty() {
-            bail!(
+            return Err(ProviderNotConfiguredError::new(
                 "no provider is ready. Run `mercury keys set zenmux` (hosted diffusion LLM) \
                  or `mercury keys set openrouter` (fast fallback), or set ZENMUX_API_KEY, \
                  OPENROUTER_API_KEY, or MERCURY_LOCAL_URL for a local server. Run `mercury doctor` \
-                 for details."
-            );
+                 for details.",
+            )
+            .into());
         }
         Ok(list)
     }
@@ -4805,5 +4790,231 @@ content = \"none\" # capture mode
         assert!(err.downcast_ref::<UsageError>().is_some());
         assert!(err.to_string().contains("--project"));
         assert!(err.to_string().contains("--config"));
+    }
+
+    /// Runs an environment-mutating unit test in an isolated single-threaded child
+    /// process so setting/removing `MERCURY_*`, `XDG_*`, `HOME`, or `USERPROFILE`
+    /// cannot race with other parallel `config::tests` tests.
+    fn run_isolated_env_test(test_name: &str, body: impl FnOnce()) {
+        const CHILD_ENV: &str = "MERCURY_CONFIG_PATH_TEST_CHILD";
+        if env::var_os(CHILD_ENV).as_deref() == Some(std::ffi::OsStr::new(test_name)) {
+            body();
+            return;
+        }
+        let exe = env::current_exe().expect("current_exe");
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                &format!("config::tests::{test_name}"),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ENV, test_name)
+            .output()
+            .expect("spawn isolated config path test");
+        assert!(
+            output.status.success(),
+            "isolated test `{test_name}` failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    fn clear_path_env() {
+        for key in [
+            "MERCURY_LOG_FILE",
+            "MERCURY_CACHE_DIR",
+            "MERCURY_CONVERSATIONS_FILE",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+            "HOME",
+            "USERPROFILE",
+        ] {
+            env::remove_var(key);
+        }
+    }
+
+    #[test]
+    fn resolve_log_path_precedence_whitespace_and_tilde_errors() {
+        run_isolated_env_test(
+            "resolve_log_path_precedence_whitespace_and_tilde_errors",
+            || {
+                clear_path_env();
+                let mut cfg = Config::from_file(ConfigFile::default(), vec![]).unwrap();
+                env::set_var("HOME", "/home/alice");
+                env::set_var("XDG_STATE_HOME", "/xdg/state");
+                cfg.logging.path = Some(PathBuf::from("  ~/cfg/logs.jsonl  "));
+
+                // Env override beats config field and trims whitespace + expands tilde.
+                env::set_var("MERCURY_LOG_FILE", "  ~/env/logs.jsonl  ");
+                assert_eq!(
+                    cfg.resolve_log_path().unwrap(),
+                    Some(PathBuf::from("/home/alice").join("env").join("logs.jsonl"))
+                );
+
+                // Whitespace-only env falls through to config field (trimmed + tilde-expanded).
+                env::set_var("MERCURY_LOG_FILE", "   \t  ");
+                assert_eq!(
+                    cfg.resolve_log_path().unwrap(),
+                    Some(PathBuf::from("/home/alice").join("cfg").join("logs.jsonl"))
+                );
+
+                // Whitespace-only config field falls through to default_log_path -> XDG_STATE_HOME.
+                cfg.logging.path = Some(PathBuf::from("  \t "));
+                assert_eq!(
+                    cfg.resolve_log_path().unwrap(),
+                    Some(
+                        PathBuf::from("/xdg/state")
+                            .join("mercury")
+                            .join("logs.jsonl")
+                    )
+                );
+
+                // Missing HOME/USERPROFILE reports exact error label for MERCURY_LOG_FILE.
+                clear_path_env();
+                env::set_var("MERCURY_LOG_FILE", " ~/env/logs.jsonl ");
+                let env_err = cfg.resolve_log_path().unwrap_err().to_string();
+                assert!(env_err.contains("MERCURY_LOG_FILE"), "{env_err}");
+                assert!(env_err.contains("HOME"), "{env_err}");
+                assert!(env_err.contains("USERPROFILE"), "{env_err}");
+
+                // Missing HOME/USERPROFILE reports exact error label for [logging].path.
+                env::set_var("MERCURY_LOG_FILE", "   ");
+                cfg.logging.path = Some(PathBuf::from(" ~/cfg/logs.jsonl "));
+                let cfg_err = cfg.resolve_log_path().unwrap_err().to_string();
+                assert!(cfg_err.contains("[logging].path"), "{cfg_err}");
+                assert!(cfg_err.contains("HOME"), "{cfg_err}");
+                assert!(cfg_err.contains("USERPROFILE"), "{cfg_err}");
+            },
+        );
+    }
+
+    #[test]
+    fn resolve_cache_dir_precedence_whitespace_and_tilde_errors() {
+        run_isolated_env_test(
+            "resolve_cache_dir_precedence_whitespace_and_tilde_errors",
+            || {
+                clear_path_env();
+                let mut cfg = Config::from_file(ConfigFile::default(), vec![]).unwrap();
+                env::set_var("HOME", "/home/alice");
+                env::set_var("XDG_CACHE_HOME", "  /xdg/cache  ");
+                cfg.cache.dir = Some(PathBuf::from("  ~/cfg/cache  "));
+
+                // Env override beats config field and trims whitespace + expands tilde.
+                env::set_var("MERCURY_CACHE_DIR", "  ~/env/cache  ");
+                assert_eq!(
+                    cfg.resolve_cache_dir().unwrap(),
+                    Some(PathBuf::from("/home/alice").join("env").join("cache"))
+                );
+                assert_eq!(default_cache_dir(), Some(PathBuf::from("~/env/cache")));
+
+                // Whitespace-only env falls through to config field (trimmed + tilde-expanded).
+                env::set_var("MERCURY_CACHE_DIR", "   \n ");
+                assert_eq!(
+                    cfg.resolve_cache_dir().unwrap(),
+                    Some(PathBuf::from("/home/alice").join("cfg").join("cache"))
+                );
+
+                // Whitespace-only config field falls through to default_cache_dir -> trimmed XDG_CACHE_HOME.
+                cfg.cache.dir = Some(PathBuf::from("   "));
+                assert_eq!(
+                    cfg.resolve_cache_dir().unwrap(),
+                    Some(
+                        PathBuf::from("/xdg/cache")
+                            .join("mercury")
+                            .join("responses")
+                    )
+                );
+
+                // Whitespace-only XDG_CACHE_HOME falls through to HOME/.cache/mercury/responses.
+                env::set_var("XDG_CACHE_HOME", " \t ");
+                assert_eq!(
+                    cfg.resolve_cache_dir().unwrap(),
+                    Some(
+                        PathBuf::from("/home/alice")
+                            .join(".cache")
+                            .join("mercury")
+                            .join("responses")
+                    )
+                );
+
+                // Missing HOME/USERPROFILE reports exact error label for MERCURY_CACHE_DIR.
+                clear_path_env();
+                env::set_var("MERCURY_CACHE_DIR", " ~/env/cache ");
+                let env_err = cfg.resolve_cache_dir().unwrap_err().to_string();
+                assert!(env_err.contains("MERCURY_CACHE_DIR"), "{env_err}");
+                assert!(env_err.contains("HOME"), "{env_err}");
+                assert!(env_err.contains("USERPROFILE"), "{env_err}");
+
+                // Missing HOME/USERPROFILE reports exact error label for [cache].dir.
+                env::set_var("MERCURY_CACHE_DIR", "   ");
+                cfg.cache.dir = Some(PathBuf::from(" ~/cfg/cache "));
+                let cfg_err = cfg.resolve_cache_dir().unwrap_err().to_string();
+                assert!(cfg_err.contains("[cache].dir"), "{cfg_err}");
+                assert!(cfg_err.contains("HOME"), "{cfg_err}");
+                assert!(cfg_err.contains("USERPROFILE"), "{cfg_err}");
+            },
+        );
+    }
+
+    #[test]
+    fn conversations_and_default_log_path_env_handling() {
+        run_isolated_env_test("conversations_and_default_log_path_env_handling", || {
+            clear_path_env();
+            env::set_var("HOME", "/home/alice");
+            env::set_var("XDG_STATE_HOME", "  /xdg/state  ");
+
+            // default_log_path preserves untrimmed MERCURY_LOG_FILE when non-empty.
+            env::set_var("MERCURY_LOG_FILE", "  /tmp/untrimmed-logs.jsonl  ");
+            assert_eq!(
+                default_log_path(),
+                Some(PathBuf::from("  /tmp/untrimmed-logs.jsonl  "))
+            );
+
+            // Whitespace-only MERCURY_LOG_FILE falls back to default_state_dir.
+            env::set_var("MERCURY_LOG_FILE", "   \t ");
+            assert_eq!(
+                default_log_path(),
+                Some(
+                    PathBuf::from("/xdg/state")
+                        .join("mercury")
+                        .join("logs.jsonl")
+                )
+            );
+
+            // default_conversations_path and resolve_conversations_path trim MERCURY_CONVERSATIONS_FILE.
+            env::set_var("MERCURY_CONVERSATIONS_FILE", "  ~/conv/store.jsonl  ");
+            assert_eq!(
+                default_conversations_path(),
+                Some(PathBuf::from("~/conv/store.jsonl"))
+            );
+            assert_eq!(
+                resolve_conversations_path().unwrap(),
+                Some(
+                    PathBuf::from("/home/alice")
+                        .join("conv")
+                        .join("store.jsonl")
+                )
+            );
+
+            // Whitespace-only MERCURY_CONVERSATIONS_FILE falls back to default_state_dir.
+            env::set_var("MERCURY_CONVERSATIONS_FILE", "  \t  ");
+            let expected_default = PathBuf::from("/xdg/state")
+                .join("mercury")
+                .join("conversations.jsonl");
+            assert_eq!(default_conversations_path(), Some(expected_default.clone()));
+            assert_eq!(
+                resolve_conversations_path().unwrap(),
+                Some(expected_default)
+            );
+
+            // Missing HOME/USERPROFILE reports exact error label for MERCURY_CONVERSATIONS_FILE.
+            clear_path_env();
+            env::set_var("MERCURY_CONVERSATIONS_FILE", " ~/conv/store.jsonl ");
+            let err = resolve_conversations_path().unwrap_err().to_string();
+            assert!(err.contains("MERCURY_CONVERSATIONS_FILE"), "{err}");
+            assert!(err.contains("HOME"), "{err}");
+            assert!(err.contains("USERPROFILE"), "{err}");
+        });
     }
 }
