@@ -619,6 +619,8 @@ where
     F: for<'a> FnMut(&'a [(&'a Path, &'a FileReport)]) -> futures::future::BoxFuture<'a, Vec<bool>>,
     P: FnMut(ProgressEvent),
 {
+    let concurrency = if opts.dry_run { 1 } else { opts.concurrency };
+    let sem = Arc::new(Semaphore::new(concurrency.max(1)));
     let gen_opts = RunOptions {
         write: false,
         check_duplicates: true,
@@ -631,7 +633,7 @@ where
         &gen_opts,
         None,
         "skipped due to --fail-fast",
-        None,
+        Some(Arc::clone(&sem)),
         on_progress,
     )
     .await;
@@ -649,14 +651,50 @@ where
                 .collect();
             confirm(&readonly).await
         };
-        let mut entries: Vec<(&Path, &mut FileReport)> = outcomes
+        let mut commit_opts = opts.clone();
+        commit_opts.write = true;
+        let needs_repair_context =
+            !commit_opts.dry_run && commit_opts.verify.is_some() && commit_opts.verify_retries > 0;
+        let mut targets: Vec<ops::RepairTarget<'_>> = outcomes
             .iter_mut()
             .filter_map(|outcome| match outcome {
-                JobOutcome::File(file) => Some((file.path.as_path(), &mut file.report)),
+                JobOutcome::File(file) => {
+                    let mut context = Vec::new();
+                    if needs_repair_context {
+                        context.extend(
+                            commit_opts
+                                .context
+                                .iter()
+                                .map(|(p, b)| (p.as_str(), b.as_str())),
+                        );
+                        for entries in &file.extra_context {
+                            context.extend(entries.iter().map(|(p, b)| (p.as_str(), b.as_str())));
+                        }
+                    }
+                    Some(ops::RepairTarget {
+                        path: file.path.as_path(),
+                        report: &mut file.report,
+                        task: &file.task,
+                        client: &file.client,
+                        opts: &commit_opts,
+                        context,
+                        temperature: file.temperature,
+                        max_tokens: file.max_tokens,
+                    })
+                }
                 JobOutcome::Json(_) => None,
             })
             .collect();
-        ops::commit_selected_writes(&mut entries, &selected, opts).await
+        ops::commit_and_verify_with_retries(
+            &mut targets,
+            &commit_opts,
+            &sem,
+            None,
+            Some(&selected),
+            Some(&mut confirm),
+            |path, content| Box::pin(ops::write_atomic(path, content)),
+        )
+        .await
     };
 
     BatchReport {
@@ -815,9 +853,15 @@ where
                 JobOutcome::Json(_) => None,
             })
             .collect();
-        ops::commit_and_verify_with_retries(&mut targets, opts, &sem, None, |path, content| {
-            Box::pin(ops::write_atomic(path, content))
-        })
+        ops::commit_and_verify_with_retries(
+            &mut targets,
+            opts,
+            &sem,
+            None,
+            None,
+            None::<ops::ConfirmRepairFn>,
+            |path, content| Box::pin(ops::write_atomic(path, content)),
+        )
         .await
     };
 
@@ -2377,6 +2421,9 @@ mod tests {
                 duration_ms: 12,
                 output_tail: String::new(),
                 revert_errors: vec![],
+                retries_used: None,
+                stop_reason: None,
+                repair_errors: vec![],
             }),
             commit: None,
             error: None,
@@ -2397,6 +2444,9 @@ mod tests {
                 duration_ms: 34,
                 output_tail: "failed".into(),
                 revert_errors: vec![],
+                retries_used: None,
+                stop_reason: None,
+                repair_errors: vec![],
             }),
             commit: None,
             error: None,
@@ -2782,6 +2832,145 @@ mod tests {
                     label: "skipped-gen".to_string(),
                 },
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn run_with_confirm_honors_verify_retries_and_prompts_for_repair_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.rs");
+        let b = dir.path().join("b.rs");
+        std::fs::write(&a, "fn a() -> i32 { 0 }\n").unwrap();
+        std::fs::write(&b, "fn b() -> i32 { 0 }\n").unwrap();
+
+        let server = crate::test_support::MockServer::start_with_handler(|n, body| {
+            let prompt = body.to_string();
+            if prompt.contains("fn b()") {
+                (
+                    200,
+                    crate::test_support::ok_completion_body("```rust\nfn b() -> i32 { 99 }\n```"),
+                )
+            } else if n == 1 || n == 2 {
+                (
+                    200,
+                    crate::test_support::ok_completion_body("```rust\nfn a() -> i32 { 1 }\n```"),
+                )
+            } else {
+                (
+                    200,
+                    crate::test_support::ok_completion_body("```rust\nfn a() -> i32 { 42 }\n```"),
+                )
+            }
+        });
+        let client = Client::new(
+            vec![(
+                "stub".into(),
+                crate::test_support::stub_provider(&server.url),
+            )],
+            crate::provider::Ledger::new(None),
+        );
+        let input = [
+            json!({ "id": "e1", "op": "edit", "file": a, "instruction": "return 42" }),
+            json!({ "id": "e2", "op": "edit", "file": b, "instruction": "return 99" }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        #[cfg(windows)]
+        let verify_cmd = format!("findstr /C:\"42\" \"{}\" >nul", a.display());
+        #[cfg(not(windows))]
+        let verify_cmd = format!("grep -q '42' '{}'", a.display());
+        let opts = RunOptions {
+            concurrency: 1,
+            verify: Some(verify_cmd),
+            verify_timeout: std::time::Duration::from_secs(10),
+            verify_retries: 1,
+            ..Default::default()
+        };
+
+        // 1. Approve a.rs initially (decline b.rs), then approve repair diff for a.rs -> pass.
+        let jobs1 = parse(&input).await.unwrap();
+        let mut confirm_calls = 0usize;
+        let report1 = run_with_confirm(&client, jobs1, &opts, |entries| {
+            confirm_calls += 1;
+            if confirm_calls == 1 {
+                assert_eq!(entries.len(), 2);
+                vec![true, false]
+            } else {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].0, a.as_path());
+                vec![true]
+            }
+        })
+        .await;
+        assert_eq!(confirm_calls, 2);
+        let v1 = report1.verify.as_ref().unwrap();
+        assert!(v1.passed);
+        assert_eq!(v1.retries_used, Some(1));
+        assert_eq!(v1.stop_reason.as_deref(), Some("passed"));
+        assert_eq!(
+            std::fs::read_to_string(&a).unwrap(),
+            "fn a() -> i32 { 42 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&b).unwrap(),
+            "fn b() -> i32 { 0 }\n"
+        );
+
+        // 2. Reset a.rs, approve initially, decline repair diff -> rollback with user_declined.
+        std::fs::write(&a, "fn a() -> i32 { 0 }\n").unwrap();
+        let server2 = crate::test_support::MockServer::start_with_handler(|n, body| {
+            if body.to_string().contains("fn b()") {
+                (
+                    200,
+                    crate::test_support::ok_completion_body("```rust\nfn b() -> i32 { 99 }\n```"),
+                )
+            } else if n <= 2 {
+                (
+                    200,
+                    crate::test_support::ok_completion_body("```rust\nfn a() -> i32 { 1 }\n```"),
+                )
+            } else {
+                (
+                    200,
+                    crate::test_support::ok_completion_body("```rust\nfn a() -> i32 { 42 }\n```"),
+                )
+            }
+        });
+        let client2 = Client::new(
+            vec![(
+                "stub".into(),
+                crate::test_support::stub_provider(&server2.url),
+            )],
+            crate::provider::Ledger::new(None),
+        );
+        let jobs2 = parse(&input).await.unwrap();
+        let mut confirm_calls2 = 0usize;
+        let report2 = run_with_confirm(&client2, jobs2, &opts, |entries| {
+            confirm_calls2 += 1;
+            if confirm_calls2 == 1 {
+                vec![true, false]
+            } else {
+                assert_eq!(entries.len(), 1);
+                vec![false]
+            }
+        })
+        .await;
+        assert_eq!(confirm_calls2, 2);
+        let v2 = report2.verify.as_ref().unwrap();
+        assert!(!v2.passed);
+        assert_eq!(v2.retries_used, Some(1));
+        assert_eq!(v2.stop_reason.as_deref(), Some("user_declined"));
+        assert_eq!(report2.results[0]["reverted"], true);
+        assert_eq!(
+            std::fs::read_to_string(&a).unwrap(),
+            "fn a() -> i32 { 0 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&b).unwrap(),
+            "fn b() -> i32 { 0 }\n"
         );
     }
 }

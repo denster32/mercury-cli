@@ -761,25 +761,68 @@ fn fmt_cost(c: Option<f64>) -> String {
         .unwrap_or_else(|| "cost n/a".into())
 }
 
+fn format_verify_retry_suffix(v: &VerifyReport) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(n) = v.retries_used {
+        parts.push(format!("retries_used={n}"));
+    }
+    if let Some(reason) = v.stop_reason.as_deref() {
+        parts.push(format!("stop_reason={reason}"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(", "))
+    }
+}
+
 fn write_verify_status(verify: Option<&VerifyReport>, quiet: bool, stderr: &mut impl Write) {
     if let Some(v) = verify {
+        let retry_suffix = format_verify_retry_suffix(v);
         if v.passed {
             if !quiet {
-                let _ = writeln!(stderr, "mercury: verify passed: {}", v.command);
+                let _ = writeln!(
+                    stderr,
+                    "mercury: verify passed: {}{retry_suffix}",
+                    v.command
+                );
             }
         } else if v.revert_errors.is_empty() {
             let _ = writeln!(
                 stderr,
-                "mercury: verify FAILED ({}), all changes rolled back:\n{}",
-                v.command, v.output_tail
+                "mercury: verify FAILED ({}), all changes rolled back{retry_suffix}:",
+                v.command
             );
+            for err in &v.repair_errors {
+                match err.path.as_deref() {
+                    Some(path) => {
+                        let _ = writeln!(stderr, "mercury: repair error ({path}): {}", err.error);
+                    }
+                    None => {
+                        let _ = writeln!(stderr, "mercury: repair error: {}", err.error);
+                    }
+                }
+            }
+            if !v.output_tail.is_empty() || v.repair_errors.is_empty() {
+                let _ = writeln!(stderr, "{}", v.output_tail);
+            }
         } else {
             let _ = writeln!(
                 stderr,
-                "mercury: verify FAILED ({}), rollback FAILED for {} file(s):",
+                "mercury: verify FAILED ({}), rollback FAILED for {} file(s){retry_suffix}:",
                 v.command,
                 v.revert_errors.len()
             );
+            for err in &v.repair_errors {
+                match err.path.as_deref() {
+                    Some(path) => {
+                        let _ = writeln!(stderr, "mercury: repair error ({path}): {}", err.error);
+                    }
+                    None => {
+                        let _ = writeln!(stderr, "mercury: repair error: {}", err.error);
+                    }
+                }
+            }
             for err in &v.revert_errors {
                 let _ = writeln!(
                     stderr,
@@ -948,6 +991,20 @@ async fn confirm_candidates(
         }
     }
     selected
+}
+
+/// Interactive `--confirm` prompt for a `--verify-retries` repair round.
+fn confirm_repair_prompt<'r>(
+    entries: &'r [(&'r Path, &'r FileReport)],
+    color: bool,
+    shutdown: ops::ShutdownRx,
+) -> futures::future::BoxFuture<'r, Vec<bool>> {
+    Box::pin(async move {
+        let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+        let mut stderr = std::io::stderr();
+        let mut shutdown = Some(shutdown);
+        confirm_file_changes(entries, color, &mut stdin, &mut stderr, &mut shutdown).await
+    })
 }
 
 async fn confirm_file_changes(
@@ -3132,17 +3189,24 @@ async fn run_file_jobs(
                 let mut shutdown = Some(ctx.shutdown.clone());
                 confirm_file_changes(&readonly, color, &mut stdin, &mut stderr, &mut shutdown).await
             };
+            let repair_shutdown = ctx.shutdown.clone();
             let commit_opts = base_opts.with_overrides(&ExecOverrides::default(), Some(&verify));
-            let mut entries: Vec<(&Path, &mut FileReport)> = jobs
-                .iter()
-                .map(|j| j.path.as_path())
-                .zip(report.files.iter_mut())
-                .collect();
-            let post = ops::commit_selected_writes(&mut entries, &selected, &commit_opts).await;
+            let post = ops::commit_selected_jobs_with_retries(
+                &client,
+                &jobs,
+                &mut report.files,
+                &selected,
+                &commit_opts,
+                &mut report.usage,
+                // Repair rounds ask again for each repaired file.
+                |entries| confirm_repair_prompt(entries, color, repair_shutdown.clone()),
+            )
+            .await;
             report.verify = post.verify;
             report.commit = post.commit;
             report.error = post.commit_error;
-            report.ok = report.files.iter().all(|f| f.ok)
+            report.ok = ctx.shutdown.borrow().is_none()
+                && report.files.iter().all(|f| f.ok)
                 && report.verify.as_ref().is_none_or(|v| v.passed)
                 && report.error.is_none();
         }
@@ -5372,6 +5436,9 @@ mod tests {
             duration_ms: 42,
             output_tail: "test failed".into(),
             revert_errors: Vec::new(),
+            retries_used: None,
+            stop_reason: None,
+            repair_errors: Vec::new(),
         }
     }
 
@@ -5409,6 +5476,55 @@ mod tests {
             String::from_utf8(buf).unwrap(),
             "mercury: verify FAILED (cargo test), rollback FAILED for 1 file(s):\n\
              mercury: rollback failed for src/lib.rs: permission denied\n\
+             test failed\n"
+        );
+    }
+
+    #[test]
+    fn write_verify_status_formats_retry_telemetry_and_repair_errors() {
+        let mut passed = sample_verify(true);
+        passed.retries_used = Some(1);
+        passed.stop_reason = Some("passed".into());
+        let mut buf = Vec::new();
+        write_verify_status(Some(&passed), false, &mut buf);
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "mercury: verify passed: cargo test (retries_used=1, stop_reason=passed)\n"
+        );
+
+        let mut buf = Vec::new();
+        write_verify_status(Some(&passed), true, &mut buf);
+        assert!(buf.is_empty(), "quiet mode should suppress verify passed");
+
+        let mut declined = sample_verify(false);
+        declined.retries_used = Some(1);
+        declined.stop_reason = Some("user_declined".into());
+        let mut buf = Vec::new();
+        write_verify_status(Some(&declined), false, &mut buf);
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "mercury: verify FAILED (cargo test), all changes rolled back (retries_used=1, stop_reason=user_declined):\n\
+             test failed\n"
+        );
+
+        let mut failed = sample_verify(false);
+        failed.retries_used = Some(1);
+        failed.stop_reason = Some("repair_error".into());
+        failed.repair_errors.push(ops::RepairError {
+            path: Some("src/a.rs".into()),
+            error: "symbol `foo` not found".into(),
+        });
+        failed.repair_errors.push(ops::RepairError {
+            path: None,
+            error: "spend limit exceeded".into(),
+        });
+        let mut buf = Vec::new();
+        write_verify_status(Some(&failed), false, &mut buf);
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "mercury: verify FAILED (cargo test), all changes rolled back (retries_used=1, stop_reason=repair_error):\n\
+             mercury: repair error (src/a.rs): symbol `foo` not found\n\
+             mercury: repair error: spend limit exceeded\n\
              test failed\n"
         );
     }
