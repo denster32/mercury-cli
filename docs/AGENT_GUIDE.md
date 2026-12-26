@@ -40,6 +40,10 @@ mercury gen --schema schema.json -o fixtures.json "20 realistic user fixtures"  
 mercury gen --stream "explain this stack trace" < trace.txt   # SSE plain text; cannot combine with --code, --schema, --json, --output, or --dry-run
 mercury gen --continue "Add pagination"                       # replay the latest `mercury gen` thread (or `--cid <ID>` / `--conversation <ID>`)
 
+# Interactive multi-turn chat REPL (human-facing; rejects --json and --dry-run)
+mercury chat -c src/main.rs --system "Be concise"             # streams by default (--no-stream disables); slash commands: /help, /reset, /multi or """, /exit, /quit, Ctrl-D
+mercury chat --continue                                       # resume latest saved thread (or `--cid <ID>` / `--conversation <ID>`) when `history = true`
+
 # 5. Benchmark configured providers before a batch (table or --json)
 mercury bench --json
 mercury bench --provider local --profile fast --runs 3 --max-cost 0.05

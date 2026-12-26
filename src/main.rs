@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use mercury::batch;
 use mercury::bench::{self, BenchOptions};
 use mercury::cache::ResponseCache;
+use mercury::chat::{self, ChatConfig};
 use mercury::config::{self, Config};
 use mercury::conversations::{self, ConversationTurn, MAX_CONVERSATIONS};
 use mercury::init_wizard;
@@ -173,6 +174,33 @@ enum Command {
         /// Resume a saved `mercury gen` conversation by ID (needs `history = true` in config).
         #[arg(long = "cid", visible_alias = "conversation", value_name = "ID")]
         cid: Option<String>,
+    },
+    /// Start an interactive multi-turn chat REPL (slash commands: /help, /reset, /multi, /exit, /quit).
+    Chat {
+        /// Context file, directory, or glob pattern to include on the first turn (repeatable).
+        #[arg(short, long = "context")]
+        context: Vec<PathBuf>,
+        /// Include .gitignore-ignored and hidden files when expanding --context directories or globs.
+        #[arg(long)]
+        include_ignored: bool,
+        /// System prompt.
+        #[arg(long)]
+        system: Option<String>,
+        /// Skip project and global config instructions for this session.
+        #[arg(long)]
+        no_instructions: bool,
+        /// Maximum completion tokens per turn.
+        #[arg(long)]
+        max_tokens: Option<u32>,
+        /// Continue the most recent saved conversation (needs `history = true` in config).
+        #[arg(long = "continue", conflicts_with = "cid")]
+        continue_last: bool,
+        /// Resume a saved conversation by ID (needs `history = true` in config).
+        #[arg(long = "cid", visible_alias = "conversation", value_name = "ID")]
+        cid: Option<String>,
+        /// Disable token streaming and print each reply only after completion.
+        #[arg(long)]
+        no_stream: bool,
     },
     /// Apply one instruction to one or more files, directories, or globs (in parallel), or `-` to filter stdin to stdout. Prints diffs unless --write.
     Edit {
@@ -1202,6 +1230,15 @@ const COMMAND_CAPABILITIES: &[CommandCapabilities] = &[
         ..CommandCapabilities::ALL
     },
     CommandCapabilities {
+        name: "chat",
+        dry_run: false,
+        json: false,
+        concurrency: false,
+        color: false,
+        no_progress: false,
+        ..CommandCapabilities::ALL
+    },
+    CommandCapabilities {
         name: "edit",
         ..CommandCapabilities::ALL
     },
@@ -1314,6 +1351,7 @@ impl Command {
     fn subcommand_name(&self) -> &'static str {
         match self {
             Command::Gen { .. } => "gen",
+            Command::Chat { .. } => "chat",
             Command::Edit { .. } => "edit",
             Command::Fill { .. } => "fill",
             Command::Batch { .. } => "batch",
@@ -1566,6 +1604,58 @@ async fn run_init(
     Ok(exit::OK)
 }
 
+struct ResolvedConversationState {
+    save_history: bool,
+    conversations_path: Option<PathBuf>,
+    resume_cid: Option<String>,
+    history: Vec<Message>,
+    prior_system: Option<String>,
+}
+
+async fn resolve_conversation_state(
+    ctx: &Ctx,
+    continue_last: bool,
+    cid: Option<&str>,
+) -> Result<ResolvedConversationState> {
+    // Conversation history is opt-in (`history = true` in config) and
+    // never written when request logging is turned off with --no-log.
+    let history_on = ctx.cfg.history;
+    let save_history = history_on && !ctx.g.no_log && !config::no_log_env();
+    if (continue_last || cid.is_some()) && !history_on {
+        return Err(UsageError::new(
+            "conversation history is off; set `history = true` in your Mercury config (for example ~/.config/mercury/config.toml) to use --continue or --cid",
+        )
+        .into());
+    }
+    let conversations_path = if history_on {
+        config::resolve_conversations_path()?
+    } else {
+        None
+    };
+    let resolved_conv = if continue_last || cid.is_some() {
+        let Some(conv_path) = conversations_path.as_deref() else {
+            return Err(UsageError::new(
+                "cannot locate conversation store (set HOME, XDG_STATE_HOME, or MERCURY_CONVERSATIONS_FILE)",
+            )
+            .into());
+        };
+        conversations::resolve_history(conv_path, continue_last, cid).await?
+    } else {
+        None
+    };
+    let (resume_cid, history, prior_system) = match resolved_conv {
+        Some(conv) => (Some(conv.conversation_id), conv.history, conv.last_system),
+        None => (None, Vec::new(), None),
+    };
+    Ok(ResolvedConversationState {
+        save_history,
+        conversations_path,
+        resume_cid,
+        history,
+        prior_system,
+    })
+}
+
 async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
     match cli.command {
         Command::Init {
@@ -1693,36 +1783,11 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     undo::check_clean_git(std::slice::from_ref(output_path)).await?;
                 }
             }
-            // Conversation history is opt-in (`history = true` in config) and
-            // never written when request logging is turned off with --no-log.
-            let history_on = ctx.cfg.history;
-            let save_history = history_on && !ctx.g.no_log && !config::no_log_env();
-            if (continue_last || cid.is_some()) && !history_on {
-                return Err(UsageError::new(
-                    "conversation history is off; set `history = true` in your Mercury config (for example ~/.config/mercury/config.toml) to use --continue or --cid",
-                )
-                .into());
-            }
-            let conversations_path = if history_on {
-                config::resolve_conversations_path()?
-            } else {
-                None
-            };
-            let resolved_conv = if continue_last || cid.is_some() {
-                let Some(conv_path) = conversations_path.as_deref() else {
-                    return Err(UsageError::new(
-                        "cannot locate conversation store (set HOME, XDG_STATE_HOME, or MERCURY_CONVERSATIONS_FILE)",
-                    )
-                    .into());
-                };
-                conversations::resolve_history(conv_path, continue_last, cid.as_deref()).await?
-            } else {
-                None
-            };
-            let (resume_cid, history, prior_system) = match resolved_conv {
-                Some(conv) => (Some(conv.conversation_id), conv.history, conv.last_system),
-                None => (None, Vec::new(), None),
-            };
+            let conv = resolve_conversation_state(&ctx, continue_last, cid.as_deref()).await?;
+            let (resume_cid, history, prior_system) =
+                (conv.resume_cid, conv.history, conv.prior_system);
+            let save_history = conv.save_history;
+            let conversations_path = conv.conversations_path;
             let instructions = (!no_instructions)
                 .then(|| ctx.cfg.instructions.clone())
                 .flatten();
@@ -1902,6 +1967,67 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 return Ok(exit::PARTIAL);
             }
             Ok(exit::OK)
+        }
+        Command::Chat {
+            context,
+            include_ignored,
+            system,
+            no_instructions,
+            max_tokens,
+            continue_last,
+            cid,
+            no_stream,
+        } => {
+            let conv = resolve_conversation_state(&ctx, continue_last, cid.as_deref()).await?;
+            let instructions = (!no_instructions)
+                .then(|| ctx.cfg.instructions.clone())
+                .flatten();
+            let initial_system = system.clone().or_else(|| {
+                if !no_instructions && instructions.is_none() {
+                    conv.prior_system
+                } else {
+                    None
+                }
+            });
+            let initial_context =
+                ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
+                    .await?;
+            let secrets: Vec<String> = ctx
+                .cfg
+                .providers
+                .values()
+                .filter_map(|p| p.api_key())
+                .collect();
+            let client = ctx.client()?;
+            let cfg = ChatConfig {
+                base_system: system,
+                initial_system,
+                instructions,
+                initial_context,
+                max_tokens,
+                temperature: ctx.g.temperature,
+                stream: !no_stream,
+                quiet: ctx.g.quiet,
+                history: conv.history,
+                conversation_id: conv.resume_cid,
+                conversations_path: conv
+                    .save_history
+                    .then_some(conv.conversations_path)
+                    .flatten(),
+                secrets,
+            };
+            let mut reader = tokio::io::BufReader::new(tokio::io::stdin());
+            let mut stdout = std::io::stdout();
+            let mut stderr = std::io::stderr();
+            chat::run_repl(
+                &client,
+                cfg,
+                &mut reader,
+                &mut stdout,
+                &mut stderr,
+                Some(ctx.shutdown.clone()),
+            )
+            .await
         }
         Command::Edit {
             files,
@@ -3987,6 +4113,10 @@ fn check_usage(
             ),
             Command::Completions { .. } => (
                 "completions prints a shell script; it cannot be combined with --json",
+                true,
+            ),
+            Command::Chat { .. } => (
+                "chat is interactive; it cannot be combined with --json",
                 true,
             ),
             _ => ("--json is not supported for this command", true),
