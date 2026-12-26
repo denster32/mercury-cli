@@ -524,50 +524,95 @@ struct Ctx {
     shutdown: ops::ShutdownRx,
 }
 
+fn logging_enabled_for(cfg: &Config, g: &Global) -> bool {
+    !g.no_log && !config::no_log_env() && cfg.logging.enabled
+}
+
+fn cache_enabled_for(cfg: &Config, g: &Global) -> bool {
+    if g.no_cache {
+        false
+    } else if g.cache {
+        true
+    } else if let Some(env_val) = config::cache_env() {
+        env_val
+    } else {
+        cfg.cache.enabled
+    }
+}
+
+fn response_cache_for(cfg: &Config, g: &Global) -> Result<Option<Arc<ResponseCache>>> {
+    if !cache_enabled_for(cfg, g) || g.dry_run {
+        return Ok(None);
+    }
+    let Some(dir) = cfg.resolve_cache_dir()? else {
+        return Ok(None);
+    };
+    Ok(Some(Arc::new(ResponseCache::new(dir, cfg.cache.ttl_secs))))
+}
+
+fn logger_for(cfg: &Config, g: &Global, source: LogSource) -> Result<Option<Arc<RequestLogger>>> {
+    if !logging_enabled_for(cfg, g) {
+        return Ok(None);
+    }
+    let Some(path) = cfg.resolve_log_path()? else {
+        return Ok(None);
+    };
+    Ok(Some(Arc::new(RequestLogger::new(
+        path,
+        source,
+        cfg.logging.content,
+        cfg.logging.max_chars,
+        g.quiet,
+    ))))
+}
+
+fn build_client_with_http(
+    cfg: &Config,
+    g: &Global,
+    shutdown: &ops::ShutdownRx,
+    source: LogSource,
+    http: reqwest::Client,
+    extra: serde_json::Map<String, Value>,
+) -> Result<Client> {
+    let mut candidates = cfg.candidates(g.provider.as_deref())?;
+    for (_, p) in candidates.iter_mut() {
+        p.apply_model_override(g.model.as_deref());
+    }
+    let ledger = Ledger::new(g.max_cost.or(cfg.max_cost_usd));
+    let mut client = Client::new_with_http(http, candidates, ledger)
+        .with_logger(logger_for(cfg, g, source)?)
+        .with_cache(response_cache_for(cfg, g)?)
+        .with_shutdown(Some(shutdown.clone()));
+    client.extra = extra;
+    client.verbose = g.verbose;
+    client.with_optional_profile(g.profile.as_deref())
+}
+
+fn build_mcp_options(
+    cfg: &Config,
+    g: &Global,
+    verify_timeout: Duration,
+    shutdown: &ops::ShutdownRx,
+) -> RunOptions {
+    let concurrency = g.concurrency.unwrap_or(cfg.concurrency).max(1);
+    let mut base = mcp::default_options(concurrency);
+    base.dry_run = g.dry_run;
+    base.instructions = cfg.instructions.clone();
+    base.temperature = g.temperature;
+    base.verify_timeout = verify_timeout;
+    base.require_clean_git = cfg.require_clean_git;
+    base.undo = cfg.undo;
+    base.shutdown = Some(shutdown.clone());
+    base
+}
+
 impl Ctx {
     fn logging_enabled(&self) -> bool {
-        !self.g.no_log && !config::no_log_env() && self.cfg.logging.enabled
+        logging_enabled_for(&self.cfg, &self.g)
     }
 
     fn cache_enabled(&self) -> bool {
-        if self.g.no_cache {
-            false
-        } else if self.g.cache {
-            true
-        } else if let Some(env_val) = config::cache_env() {
-            env_val
-        } else {
-            self.cfg.cache.enabled
-        }
-    }
-
-    fn response_cache(&self) -> Result<Option<Arc<ResponseCache>>> {
-        if !self.cache_enabled() || self.g.dry_run {
-            return Ok(None);
-        }
-        let Some(dir) = self.cfg.resolve_cache_dir()? else {
-            return Ok(None);
-        };
-        Ok(Some(Arc::new(ResponseCache::new(
-            dir,
-            self.cfg.cache.ttl_secs,
-        ))))
-    }
-
-    fn logger(&self, source: LogSource) -> Result<Option<Arc<RequestLogger>>> {
-        if !self.logging_enabled() {
-            return Ok(None);
-        }
-        let Some(path) = self.cfg.resolve_log_path()? else {
-            return Ok(None);
-        };
-        Ok(Some(Arc::new(RequestLogger::new(
-            path,
-            source,
-            self.cfg.logging.content,
-            self.cfg.logging.max_chars,
-            self.g.quiet,
-        ))))
+        cache_enabled_for(&self.cfg, &self.g)
     }
 
     fn client(&self) -> Result<Client> {
@@ -576,18 +621,14 @@ impl Ctx {
 
     fn client_with_source(&self, source: LogSource) -> Result<Client> {
         let extra = parse_extra(&self.g.extra)?;
-        let mut candidates = self.cfg.candidates(self.g.provider.as_deref())?;
-        for (_, p) in candidates.iter_mut() {
-            p.apply_model_override(self.g.model.as_deref());
-        }
-        let ledger = Ledger::new(self.g.max_cost.or(self.cfg.max_cost_usd));
-        let mut client = Client::new(candidates, ledger)
-            .with_logger(self.logger(source)?)
-            .with_cache(self.response_cache()?)
-            .with_shutdown(Some(self.shutdown.clone()));
-        client.extra = extra;
-        client.verbose = self.g.verbose;
-        client.with_optional_profile(self.g.profile.as_deref())
+        build_client_with_http(
+            &self.cfg,
+            &self.g,
+            &self.shutdown,
+            source,
+            Client::default_http_client(),
+            extra,
+        )
     }
 
     fn concurrency(&self) -> usize {
@@ -2015,16 +2056,32 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             Ok(code)
         }
         Command::Mcp { timeout } => {
-            let client = ctx.client_with_source(LogSource::Mcp)?;
-            let mut base = mcp::default_options(ctx.concurrency());
-            base.dry_run = ctx.g.dry_run;
-            base.instructions = ctx.cfg.instructions.clone();
-            base.temperature = ctx.g.temperature;
-            base.verify_timeout = Duration::from_secs(timeout.verify_timeout);
-            base.require_clean_git = ctx.cfg.require_clean_git;
-            base.undo = ctx.cfg.undo;
-            base.shutdown = Some(ctx.shutdown.clone());
-            mcp::serve(client, base).await?;
+            let extra = parse_extra(&ctx.g.extra)?;
+            let verify_timeout = Duration::from_secs(timeout.verify_timeout);
+            let base = build_mcp_options(&ctx.cfg, &ctx.g, verify_timeout, &ctx.shutdown);
+            let explicit_config = ctx.g.config.clone();
+            let g = ctx.g;
+            let shutdown = ctx.shutdown;
+            let resolver = Arc::new(mcp::ReloadingClientResolver::new(
+                explicit_config,
+                Client::default_http_client(),
+                move |cfg, http| {
+                    let client = build_client_with_http(
+                        cfg,
+                        &g,
+                        &shutdown,
+                        LogSource::Mcp,
+                        http,
+                        extra.clone(),
+                    )?;
+                    let resolved_base = build_mcp_options(cfg, &g, verify_timeout, &shutdown);
+                    Ok(mcp::ResolvedClient {
+                        client,
+                        base: resolved_base,
+                    })
+                },
+            ));
+            mcp::serve(resolver, base).await?;
             Ok(exit::OK)
         }
         Command::Providers { models } => run_providers(&ctx, models).await,
@@ -2081,7 +2138,19 @@ enum ProviderModelsStatus {
     },
     Error {
         detail: String,
+        info: ErrorInfo,
     },
+}
+
+fn attach_error_info_fields(row: &mut Value, info: &ErrorInfo) {
+    row["error_code"] = json!(info.error_code);
+    row["retryable"] = json!(info.retryable);
+    if let Some(http_status) = info.http_status {
+        row["http_status"] = json!(http_status);
+    }
+    if let Some(retry_after_ms) = info.retry_after_ms {
+        row["retry_after_ms"] = json!(retry_after_ms);
+    }
 }
 
 fn matches_model_queries(model_id: &str, queries: &[String]) -> bool {
@@ -2118,6 +2187,7 @@ async fn probe_provider_models(
                         latency_ms: list.latency_ms,
                     },
                     Err(e) => ProviderModelsStatus::Error {
+                        info: ErrorInfo::from_provider(&e),
                         detail: e.to_string(),
                     },
                 }
@@ -2129,8 +2199,14 @@ async fn probe_provider_models(
 }
 
 fn format_live_models_summary(models: &[String], configured_model: &str) -> String {
+    let configured_available = models.iter().any(|id| id == configured_model);
+    let missing_note = if configured_available {
+        String::new()
+    } else {
+        format!("  [configured `{configured_model}` not listed]")
+    };
     if models.is_empty() {
-        return "(none)".to_string();
+        return format!("(none){missing_note}");
     }
     const MAX_PREVIEW: usize = 5;
     let preview: Vec<String> = models
@@ -2146,13 +2222,13 @@ fn format_live_models_summary(models: &[String], configured_model: &str) -> Stri
         .collect();
     if models.len() > MAX_PREVIEW {
         format!(
-            "{} (+{} more; {} total)",
+            "{} (+{} more; {} total){missing_note}",
             preview.join(", "),
             models.len() - MAX_PREVIEW,
             models.len()
         )
     } else {
-        preview.join(", ")
+        format!("{}{missing_note}", preview.join(", "))
     }
 }
 
@@ -2172,6 +2248,20 @@ async fn run_providers(ctx: &Ctx, with_models: bool) -> Result<u8> {
             .collect()
     } else {
         std::collections::BTreeMap::new()
+    };
+    let mut ok_count = 0usize;
+    let mut error_count = 0usize;
+    for status in live_results.values() {
+        match status {
+            ProviderModelsStatus::Ok { .. } => ok_count += 1,
+            ProviderModelsStatus::Error { .. } => error_count += 1,
+            ProviderModelsStatus::Unready { .. } => {}
+        }
+    }
+    let overall_ok = if with_models {
+        ok_count > 0 && error_count == 0
+    } else {
+        true
     };
 
     let rows: Vec<Value> = ctx
@@ -2218,12 +2308,13 @@ async fn run_providers(ctx: &Ctx, with_models: bool) -> Result<u8> {
                         row["live_models"] = json!([]);
                         row["models_detail"] = json!(detail);
                     }
-                    ProviderModelsStatus::Error { detail } => {
+                    ProviderModelsStatus::Error { detail, info } => {
                         row["models_status"] = json!("error");
                         row["configured_model_available"] = json!(false);
                         row["live_models"] = json!([]);
                         row["models_error"] = json!(detail);
                         row["models_detail"] = json!(detail);
+                        attach_error_info_fields(&mut row, info);
                     }
                 }
             }
@@ -2234,7 +2325,7 @@ async fn run_providers(ctx: &Ctx, with_models: bool) -> Result<u8> {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
-                "ok": true,
+                "ok": overall_ok,
                 "default": ctx.cfg.default,
                 "fallback": ctx.cfg.fallback,
                 "providers": rows
@@ -2336,7 +2427,7 @@ async fn run_providers(ctx: &Ctx, with_models: bool) -> Result<u8> {
                             format_live_models_summary(models, &p.model)
                         );
                     }
-                    ProviderModelsStatus::Error { detail } => {
+                    ProviderModelsStatus::Error { detail, .. } => {
                         println!("{:<12} models: error ({detail})", "");
                     }
                     ProviderModelsStatus::Unready { .. } => {}
@@ -2344,7 +2435,13 @@ async fn run_providers(ctx: &Ctx, with_models: bool) -> Result<u8> {
             }
         }
     }
-    Ok(exit::OK)
+    Ok(if !with_models || overall_ok {
+        exit::OK
+    } else if ok_count > 0 {
+        exit::PARTIAL
+    } else {
+        exit::ERROR
+    })
 }
 
 async fn run_models(ctx: &Ctx, queries: &[String]) -> Result<u8> {
@@ -2415,13 +2512,14 @@ async fn run_models(ctx: &Ctx, queries: &[String]) -> Result<u8> {
                     println!("{name} ({status}): {detail}");
                 }
             }
-            ProviderModelsStatus::Error { detail } => {
+            ProviderModelsStatus::Error { detail, info } => {
                 error_count += 1;
                 row["status"] = json!("error");
                 row["configured_model_available"] = json!(false);
                 row["models"] = json!([]);
                 row["error"] = json!(detail);
                 row["detail"] = json!(detail);
+                attach_error_info_fields(&mut row, &info);
                 if !ctx.g.json {
                     println!("{name} (error): {detail}");
                 }
@@ -2645,7 +2743,7 @@ async fn run_fill_watch(
         state.tracked_count(),
         interval.as_millis()
     ));
-    let (mut cycles, mut budget_stopped) = (0usize, false);
+    let (mut cycles, mut budget_stopped, mut any_ok) = (0usize, false, false);
     while stop_rx.borrow().is_none() {
         tokio::select! {
             _ = tokio::time::sleep(interval) => {}
@@ -2655,7 +2753,14 @@ async fn run_fill_watch(
         if triggered.is_empty() {
             continue;
         }
-        if client.ledger.check().is_err() {
+        if let Err(err) = client.ledger.check() {
+            if ctx.g.json {
+                let envelope = ErrorInfo::from_provider(&err).to_error_envelope(&err.to_string());
+                println!("{envelope}");
+                let _ = std::io::stdout().flush();
+            } else {
+                eprintln!("mercury: error: {err}");
+            }
             budget_stopped = true;
             break;
         }
@@ -2667,6 +2772,9 @@ async fn run_fill_watch(
             })
             .collect();
         let report = ops::run_jobs(&client, &jobs, &opts).await;
+        if report.files.iter().any(|f| f.ok) {
+            any_ok = true;
+        }
         state.record_report(&triggered, &report);
         cycles += 1;
         print_report_with_json_mode(ctx, &report, mode, true);
@@ -2691,7 +2799,11 @@ async fn run_fill_watch(
         "watch {reason}: {cycles} cycle(s) · spent ${:.4}",
         client.ledger.spent()
     ));
-    Ok(exit::OK)
+    if budget_stopped {
+        Ok(if any_ok { exit::PARTIAL } else { exit::ERROR })
+    } else {
+        Ok(exit::OK)
+    }
 }
 
 async fn run_stdin_file_job(
@@ -3858,6 +3970,8 @@ fn check_usage(
     if command.confirm_requested() {
         let msg = if json {
             Some("--confirm cannot be combined with --json")
+        } else if matches!(command, Command::Fill { watch: true, .. }) {
+            Some("--confirm cannot be combined with fill --watch")
         } else if matches!(command, Command::Edit { files, .. } | Command::Fill { files, .. } if has_stdin_target(files))
         {
             Some("--confirm cannot be combined with reading target source from stdin (-)")
@@ -5879,6 +5993,38 @@ mod tests {
             }
         }
 
+        // 5b. fill --watch --confirm fails on both TTY and non-TTY.
+        let fill_watch_confirm = Command::Fill {
+            files: vec![PathBuf::from(".")],
+            filename: None,
+            hint: None,
+            marker: tasks::DEFAULT_FILL_MARKER.into(),
+            context: Vec::new(),
+            include_ignored: false,
+            system: None,
+            no_instructions: false,
+            max_tokens: None,
+            watch: true,
+            interval_ms: watch::DEFAULT_INTERVAL_MS,
+            apply: confirm_apply.clone(),
+        };
+        for tty in [false, true] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                check_usage(
+                    &fill_watch_confirm,
+                    tty,
+                    false,
+                    false,
+                    &mut stdout,
+                    &mut stderr
+                ),
+                Some(exit::USAGE)
+            );
+            assert!(String::from_utf8(stderr).unwrap().contains("fill --watch"));
+        }
+
         // 6. clap rejects --confirm combined with --write.
         for args in [
             vec!["mercury", "edit", "a.rs", "-i", "x", "--confirm", "--write"],
@@ -6227,5 +6373,38 @@ mod tests {
             "meta-llama/Llama-3.1-8B",
             &["llama".into(), "70b".into()]
         ));
+    }
+
+    #[test]
+    fn format_live_models_summary_warns_only_when_configured_model_is_absent() {
+        assert_eq!(
+            format_live_models_summary(&[], "missing-model"),
+            "(none)  [configured `missing-model` not listed]"
+        );
+
+        let short: Vec<String> = vec!["alpha".into(), "beta".into()];
+        assert_eq!(format_live_models_summary(&short, "beta"), "alpha, beta*");
+        assert_eq!(
+            format_live_models_summary(&short, "gamma"),
+            "alpha, beta  [configured `gamma` not listed]"
+        );
+
+        let long: Vec<String> = vec![
+            "m1".into(),
+            "m2".into(),
+            "m3".into(),
+            "m4".into(),
+            "m5".into(),
+            "m6".into(),
+            "z-configured".into(),
+        ];
+        assert_eq!(
+            format_live_models_summary(&long, "z-configured"),
+            "m1, m2, m3, m4, m5 (+2 more; 7 total)"
+        );
+        assert_eq!(
+            format_live_models_summary(&long, "absent-model"),
+            "m1, m2, m3, m4, m5 (+2 more; 7 total)  [configured `absent-model` not listed]"
+        );
     }
 }
