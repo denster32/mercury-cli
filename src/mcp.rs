@@ -384,7 +384,8 @@ fn tool_list() -> Value {
             "latency_ms": {"type": "integer"},
             "tokens_per_sec": {"type": "number"},
             "usage": usage_schema,
-            "fell_back_from": {"type": "array", "items": {"type": "string"}}
+            "fell_back_from": {"type": "array", "items": {"type": "string"}},
+            "cached": {"type": "boolean"}
         },
         "required": ["provider", "model", "diffusion", "latency_ms", "usage"]
     });

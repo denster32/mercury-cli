@@ -83,6 +83,8 @@ pub struct LogEntry {
     pub finish_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fell_back_from: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cached: bool,
     pub status: LogStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -1091,6 +1093,8 @@ struct StatsRow {
     cost_usd: Option<f64>,
     #[serde(default)]
     fell_back_from: Vec<String>,
+    #[serde(default)]
+    cached: bool,
     status: LogStatus,
 }
 
@@ -1126,6 +1130,8 @@ struct StatsQueryRecord<'a> {
     cost_usd: Option<f64>,
     #[serde(default, borrow)]
     fell_back_from: Vec<Cow<'a, str>>,
+    #[serde(default)]
+    cached: bool,
     status: LogStatus,
     #[serde(default, borrow, deserialize_with = "deserialize_opt_cow_str")]
     error: Option<Cow<'a, str>>,
@@ -1141,6 +1147,7 @@ struct CompactStatsRow {
     provider: String,
     status: LogStatus,
     fell_back: bool,
+    cached: bool,
     prompt_tokens: u64,
     completion_tokens: u64,
     cost_usd: Option<f64>,
@@ -1153,6 +1160,7 @@ impl StatsQueryRecord<'_> {
             provider: self.provider.as_ref().to_owned(),
             status: self.status,
             fell_back: !self.fell_back_from.is_empty(),
+            cached: self.cached,
             prompt_tokens: self.prompt_tokens,
             completion_tokens: self.completion_tokens,
             cost_usd: self.cost_usd,
@@ -1165,6 +1173,7 @@ struct StatsSample<'a> {
     provider: &'a str,
     status: LogStatus,
     fell_back: bool,
+    cached: bool,
     prompt_tokens: u64,
     completion_tokens: u64,
     cost_usd: Option<f64>,
@@ -1177,6 +1186,7 @@ struct StatsAcc {
     ok: u64,
     errors: u64,
     fallbacks: u64,
+    cache_hits: u64,
     prompt_tokens: u64,
     completion_tokens: u64,
     cost_usd: f64,
@@ -1185,6 +1195,10 @@ struct StatsAcc {
 
 impl StatsAcc {
     fn add(&mut self, s: &StatsSample<'_>) {
+        if s.cached {
+            self.cache_hits += 1;
+            return;
+        }
         self.calls += 1;
         match s.status {
             LogStatus::Ok => self.ok += 1,
@@ -1210,6 +1224,7 @@ impl StatsAcc {
             ok: self.ok,
             errors: self.errors,
             fallbacks: self.fallbacks,
+            cache_hits: self.cache_hits,
             prompt_tokens: self.prompt_tokens,
             completion_tokens: self.completion_tokens,
             cost_usd: self.cost_usd,
@@ -1241,6 +1256,7 @@ impl StatsCollector {
             provider: &r.provider,
             status: r.status,
             fell_back: !r.fell_back_from.is_empty(),
+            cached: r.cached,
             prompt_tokens: r.prompt_tokens,
             completion_tokens: r.completion_tokens,
             cost_usd: r.cost_usd,
@@ -1253,6 +1269,7 @@ impl StatsCollector {
             provider: r.provider.as_ref(),
             status: r.status,
             fell_back: !r.fell_back_from.is_empty(),
+            cached: r.cached,
             prompt_tokens: r.prompt_tokens,
             completion_tokens: r.completion_tokens,
             cost_usd: r.cost_usd,
@@ -1265,6 +1282,7 @@ impl StatsCollector {
             provider: &r.provider,
             status: r.status,
             fell_back: r.fell_back,
+            cached: r.cached,
             prompt_tokens: r.prompt_tokens,
             completion_tokens: r.completion_tokens,
             cost_usd: r.cost_usd,
@@ -1277,6 +1295,7 @@ impl StatsCollector {
             provider: &e.provider,
             status: e.status,
             fell_back: !e.fell_back_from.is_empty(),
+            cached: e.cached,
             prompt_tokens: e.prompt_tokens,
             completion_tokens: e.completion_tokens,
             cost_usd: e.cost_usd,
@@ -1985,6 +2004,7 @@ pub struct AggregateStats {
     pub ok: u64,
     pub errors: u64,
     pub fallbacks: u64,
+    pub cache_hits: u64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub cost_usd: f64,
@@ -2032,6 +2052,7 @@ pub fn format_entries(entries: &[LogEntry]) -> String {
             .cost_usd
             .map(|c| format!("${c:.4}"))
             .unwrap_or_else(|| "cost n/a".into());
+        let cached = if e.cached { "  cached" } else { "" };
         let fb = if e.fell_back_from.is_empty() {
             String::new()
         } else {
@@ -2043,7 +2064,7 @@ pub fn format_entries(entries: &[LogEntry]) -> String {
             .map(|msg| format!("  error={msg}"))
             .unwrap_or_default();
         out.push_str(&format!(
-            "{}  {:<3}  {:<5}  {}/{}  {}ms  {}in/{}out  {}{}{}\n",
+            "{}  {:<3}  {:<5}  {}/{}  {}ms  {}in/{}out  {}{}{}{}\n",
             e.timestamp,
             e.source.as_str(),
             e.status.as_str(),
@@ -2053,6 +2074,7 @@ pub fn format_entries(entries: &[LogEntry]) -> String {
             e.prompt_tokens,
             e.completion_tokens,
             cost,
+            cached,
             fb,
             err,
         ));
@@ -2062,7 +2084,7 @@ pub fn format_entries(entries: &[LogEntry]) -> String {
 
 /// Format aggregated log statistics as a human-readable summary table, using `diag` for empty states.
 pub fn format_stats_with_diagnostics(report: &LogStatsReport, diag: &LogDiagnostics<'_>) -> String {
-    if report.total.calls == 0 {
+    if report.total.calls == 0 && report.total.cache_hits == 0 {
         return diag.format_empty_message();
     }
     format_stats(report)
@@ -2070,23 +2092,33 @@ pub fn format_stats_with_diagnostics(report: &LogStatsReport, diag: &LogDiagnost
 
 /// Format aggregated log statistics as a human-readable summary table.
 pub fn format_stats(report: &LogStatsReport) -> String {
-    if report.total.calls == 0 {
+    if report.total.calls == 0 && report.total.cache_hits == 0 {
         return "no log entries\n".to_string();
     }
     let mut out = String::new();
     out.push_str(&format!(
-        "{:<14} {:>6} {:>6} {:>6} {:>9} {:>10} {:>10} {:>10} {:>9}\n",
-        "provider", "calls", "ok", "err", "fallbacks", "in_tok", "out_tok", "cost_usd", "avg_ms"
+        "{:<14} {:>6} {:>6} {:>6} {:>9} {:>7} {:>10} {:>10} {:>10} {:>9}\n",
+        "provider",
+        "calls",
+        "ok",
+        "err",
+        "fallbacks",
+        "cached",
+        "in_tok",
+        "out_tok",
+        "cost_usd",
+        "avg_ms"
     ));
     for p in &report.providers {
         let s = &p.stats;
         out.push_str(&format!(
-            "{:<14} {:>6} {:>6} {:>6} {:>9} {:>10} {:>10} {:>10} {:>9}\n",
+            "{:<14} {:>6} {:>6} {:>6} {:>9} {:>7} {:>10} {:>10} {:>10} {:>9}\n",
             p.provider,
             s.calls,
             s.ok,
             s.errors,
             s.fallbacks,
+            s.cache_hits,
             s.prompt_tokens,
             s.completion_tokens,
             format!("${:.4}", s.cost_usd),
@@ -2095,12 +2127,13 @@ pub fn format_stats(report: &LogStatsReport) -> String {
     }
     let t = &report.total;
     out.push_str(&format!(
-        "{:<14} {:>6} {:>6} {:>6} {:>9} {:>10} {:>10} {:>10} {:>9}\n",
+        "{:<14} {:>6} {:>6} {:>6} {:>9} {:>7} {:>10} {:>10} {:>10} {:>9}\n",
         "TOTAL",
         t.calls,
         t.ok,
         t.errors,
         t.fallbacks,
+        t.cache_hits,
         t.prompt_tokens,
         t.completion_tokens,
         format!("${:.4}", t.cost_usd),
@@ -2126,6 +2159,7 @@ mod tests {
             cost_usd: Some(0.0025),
             finish_reason: if ok { Some("stop".into()) } else { None },
             fell_back_from: Vec::new(),
+            cached: false,
             status: if ok { LogStatus::Ok } else { LogStatus::Error },
             error: if ok { None } else { Some("timeout".into()) },
             error_code: if ok { None } else { Some("timeout".into()) },
@@ -4037,5 +4071,76 @@ mod tests {
         assert_eq!(res_all.total_entries, 4);
         assert_eq!(res_all.skipped_lines, 2);
         assert_eq!(res_all.data, compute_stats(&[e1, e2, e4]));
+    }
+
+    #[test]
+    fn cached_log_entries_serialize_conditionally_and_stats_track_cache_hits_separately() {
+        let mut live = sample_entry("zenmux", "llada", "2026-12-18T12:00:00.000Z", true);
+        live.latency_ms = 240;
+        live.prompt_tokens = 150;
+        live.completion_tokens = 60;
+        live.cost_usd = Some(0.005);
+
+        let live_json = serde_json::to_string(&live).unwrap();
+        assert!(
+            !live_json.contains("\"cached\""),
+            "non-cached LogEntry must omit cached key: {live_json}"
+        );
+
+        let mut hit1 = sample_entry("zenmux", "llada", "2026-12-18T12:01:00.000Z", true);
+        hit1.cached = true;
+        hit1.latency_ms = 0;
+        hit1.prompt_tokens = 150;
+        hit1.completion_tokens = 60;
+        hit1.cost_usd = Some(0.0);
+
+        let mut hit2 = hit1.clone();
+        hit2.timestamp = "2026-12-18T12:02:00.000Z".into();
+
+        let hit_json = serde_json::to_string(&hit1).unwrap();
+        assert!(
+            hit_json.contains("\"cached\":true"),
+            "cached LogEntry must include cached:true: {hit_json}"
+        );
+
+        // Legacy line without `cached` deserializes cleanly via StatsRow.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs.jsonl");
+        let content = format!(
+            "{}\n{}\n{}\n",
+            live_json,
+            serde_json::to_string(&hit1).unwrap(),
+            serde_json::to_string(&hit2).unwrap(),
+        );
+        fs::write(&path, content).unwrap();
+
+        let report = query_stats(&path, &LogFilter::default()).unwrap();
+        assert_eq!(
+            report,
+            compute_stats(&[live.clone(), hit1.clone(), hit2.clone()])
+        );
+        assert_eq!(report.total.calls, 1);
+        assert_eq!(report.total.ok, 1);
+        assert_eq!(report.total.errors, 0);
+        assert_eq!(report.total.cache_hits, 2);
+        assert_eq!(report.total.prompt_tokens, 150);
+        assert_eq!(report.total.completion_tokens, 60);
+        assert_eq!(report.total.avg_latency_ms, 240);
+        assert!((report.total.cost_usd - 0.005).abs() < 1e-9);
+
+        // `format_entries` appends `cached` only on cached rows.
+        let formatted_entries = format_entries(&[live, hit1.clone()]);
+        let lines: Vec<&str> = formatted_entries.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(!lines[0].contains("cached"));
+        assert!(lines[1].ends_with("  cached"));
+
+        // `format_stats` renders a table even when all entries are cache hits.
+        let cache_only = compute_stats(&[hit1, hit2]);
+        assert_eq!(cache_only.total.calls, 0);
+        assert_eq!(cache_only.total.cache_hits, 2);
+        let formatted_stats = format_stats(&cache_only);
+        assert!(formatted_stats.contains("cached"));
+        assert!(formatted_stats.contains("TOTAL"));
     }
 }
