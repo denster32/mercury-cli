@@ -606,160 +606,6 @@ fn collect_cached_context_arcs(
         .collect()
 }
 
-/// Run all jobs and optionally verify + roll back all written files if `opts.verify` is set.
-pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> BatchReport {
-    run_with_report_and_normalized(client, jobs, opts, None, "skipped due to --fail-fast", None)
-        .await
-}
-
-/// Run all jobs with writes deferred, invoke `confirm` on the resulting file
-/// reports (skipped in `--dry-run`), write only the approved files atomically,
-/// and optionally verify + roll back written files if `opts.verify` is set.
-pub async fn run_with_confirm<F>(
-    client: &Client,
-    jobs: Vec<Job>,
-    opts: &RunOptions,
-    mut confirm: F,
-) -> BatchReport
-where
-    F: FnMut(&[(&Path, &FileReport)]) -> Vec<bool>,
-{
-    run_with_confirm_with_progress(
-        client,
-        jobs,
-        opts,
-        |entries| {
-            let selected = confirm(entries);
-            Box::pin(async move { selected })
-        },
-        None::<fn(ProgressEvent)>,
-    )
-    .await
-}
-
-/// Like [`run_with_confirm`], invoking `on_progress` as each job resolves
-/// before invoking `confirm`.
-pub async fn run_with_confirm_with_progress<F, P>(
-    client: &Client,
-    jobs: Vec<Job>,
-    opts: &RunOptions,
-    mut confirm: F,
-    on_progress: Option<P>,
-) -> BatchReport
-where
-    F: for<'a> FnMut(&'a [(&'a Path, &'a FileReport)]) -> futures::future::BoxFuture<'a, Vec<bool>>,
-    P: FnMut(ProgressEvent),
-{
-    let concurrency = if opts.dry_run { 1 } else { opts.concurrency };
-    let sem = Arc::new(Semaphore::new(concurrency.max(1)));
-    let gen_opts = RunOptions {
-        write: false,
-        check_duplicates: true,
-        verify: None,
-        ..opts.clone()
-    };
-    let mut outcomes = execute_outcomes(
-        client,
-        jobs,
-        &gen_opts,
-        None,
-        "skipped due to --fail-fast",
-        Some(Arc::clone(&sem)),
-        on_progress,
-    )
-    .await;
-
-    let post = if opts.dry_run || ops::shutdown_signal(opts.shutdown.as_ref()).is_some() {
-        ops::PostWriteOutcome::default()
-    } else {
-        let selected = {
-            let readonly: Vec<(&Path, &FileReport)> = outcomes
-                .iter()
-                .filter_map(|outcome| match outcome {
-                    JobOutcome::File(file) => Some((file.path.as_path(), &file.report)),
-                    JobOutcome::Json(_) => None,
-                })
-                .collect();
-            confirm(&readonly).await
-        };
-        let mut commit_opts = opts.clone();
-        commit_opts.write = true;
-        let needs_repair_context =
-            !commit_opts.dry_run && commit_opts.verify.is_some() && commit_opts.verify_retries > 0;
-        let mut targets: Vec<ops::RepairTarget<'_>> = outcomes
-            .iter_mut()
-            .filter_map(|outcome| match outcome {
-                JobOutcome::File(file) => {
-                    let mut context = Vec::new();
-                    if needs_repair_context {
-                        context.extend(
-                            commit_opts
-                                .context
-                                .iter()
-                                .map(|(p, b)| (p.as_str(), b.as_str())),
-                        );
-                        for entries in &file.extra_context {
-                            context.extend(entries.iter().map(|(p, b)| (p.as_str(), b.as_str())));
-                        }
-                    }
-                    Some(ops::RepairTarget {
-                        path: file.path.as_path(),
-                        report: &mut file.report,
-                        task: &file.task,
-                        client: &file.client,
-                        opts: &commit_opts,
-                        context,
-                        temperature: file.temperature,
-                        max_tokens: file.max_tokens,
-                    })
-                }
-                JobOutcome::Json(_) => None,
-            })
-            .collect();
-        ops::commit_and_verify_with_retries(
-            &mut targets,
-            &commit_opts,
-            &sem,
-            None,
-            Some(&selected),
-            Some(&mut confirm),
-            |path, content| Box::pin(ops::write_atomic(path, content)),
-        )
-        .await
-    };
-
-    BatchReport {
-        results: serialize_outcomes(outcomes),
-        verify: post.verify,
-        undo_saved: post.undo_saved,
-        commit: post.commit,
-        error: post.commit_error,
-    }
-}
-
-/// Like [`run_with_report`], invoking `on_progress` as each job resolves
-/// (including jobs skipped due to `--fail-fast`).
-pub async fn run_with_report_with_progress<P>(
-    client: &Client,
-    jobs: Vec<Job>,
-    opts: &RunOptions,
-    on_progress: P,
-) -> BatchReport
-where
-    P: FnMut(ProgressEvent),
-{
-    run_with_report_and_normalized_with_progress(
-        client,
-        jobs,
-        opts,
-        None,
-        "skipped due to --fail-fast",
-        None,
-        Some(on_progress),
-    )
-    .await
-}
-
 fn job_progress_label(job: &Job) -> String {
     match job {
         Job::File { id, job, .. } => match id {
@@ -773,7 +619,7 @@ fn job_progress_label(job: &Job) -> String {
     }
 }
 
-struct FileOutcome {
+struct PreparedFile {
     id: Value,
     path: PathBuf,
     task: FileTask,
@@ -784,47 +630,84 @@ struct FileOutcome {
     report: FileReport,
 }
 
-enum JobOutcome {
-    File(Box<FileOutcome>),
-    Json(Value),
+enum PreparedItem {
+    File(Box<PreparedFile>),
+    Done(Value),
 }
 
-impl JobOutcome {
+impl PreparedItem {
     fn is_ok(&self) -> bool {
         match self {
-            JobOutcome::File(file) => file.report.ok,
-            JobOutcome::Json(v) => v["ok"].as_bool().unwrap_or(false),
+            PreparedItem::File(file) => file.report.ok,
+            PreparedItem::Done(v) => v["ok"].as_bool().unwrap_or(false),
         }
     }
 }
 
-fn serialize_outcomes(outcomes: Vec<JobOutcome>) -> Vec<Value> {
-    outcomes
-        .into_iter()
-        .map(|outcome| match outcome {
-            JobOutcome::File(file) => {
-                let mut v = serde_json::to_value(&file.report).unwrap_or_default();
-                v["id"] = file.id;
-                v
-            }
-            JobOutcome::Json(v) => v,
-        })
-        .collect()
+pub(crate) struct PreparedBatch {
+    items: Vec<PreparedItem>,
+    sem: Arc<Semaphore>,
 }
 
-pub(crate) async fn run_with_report_and_normalized(
+impl PreparedBatch {
+    pub(crate) fn has_changes(&self) -> bool {
+        self.items.iter().any(|item| {
+            matches!(
+                item,
+                PreparedItem::File(file) if file.report.ok && file.report.changed
+            )
+        })
+    }
+
+    pub(crate) fn changed_paths(&self) -> Vec<PathBuf> {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                PreparedItem::File(file) if file.report.ok && file.report.changed => {
+                    Some(file.path.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn into_report(self) -> BatchReport {
+        BatchReport {
+            results: self.into_results(),
+            verify: None,
+            undo_saved: false,
+            commit: None,
+            error: None,
+        }
+    }
+
+    fn into_results(self) -> Vec<Value> {
+        self.items
+            .into_iter()
+            .map(|item| match item {
+                PreparedItem::File(file) => {
+                    let mut v = serde_json::to_value(&file.report).unwrap_or_default();
+                    v["id"] = file.id;
+                    v
+                }
+                PreparedItem::Done(v) => v,
+            })
+            .collect()
+    }
+}
+
+/// Phase 1: run all file-job inference and `Job::Gen` calls concurrently without writing to disk.
+pub(crate) async fn prepare(
     client: &Client,
     jobs: Vec<Job>,
     opts: &RunOptions,
-    normalized_file_paths: Option<&[PathBuf]>,
     fail_fast_reason: &str,
     permits: Option<Arc<Semaphore>>,
-) -> BatchReport {
-    run_with_report_and_normalized_with_progress(
+) -> PreparedBatch {
+    prepare_with_progress(
         client,
         jobs,
         opts,
-        normalized_file_paths,
         fail_fast_reason,
         permits,
         None::<fn(ProgressEvent)>,
@@ -832,89 +715,14 @@ pub(crate) async fn run_with_report_and_normalized(
     .await
 }
 
-async fn run_with_report_and_normalized_with_progress<P>(
+async fn prepare_with_progress<P>(
     client: &Client,
     jobs: Vec<Job>,
     opts: &RunOptions,
-    normalized_file_paths: Option<&[PathBuf]>,
-    fail_fast_reason: &str,
-    permits: Option<Arc<Semaphore>>,
-    on_progress: Option<P>,
-) -> BatchReport
-where
-    P: FnMut(ProgressEvent),
-{
-    let concurrency = if opts.dry_run { 1 } else { opts.concurrency };
-    let sem = permits.unwrap_or_else(|| Arc::new(Semaphore::new(concurrency.max(1))));
-    let mut outcomes = execute_outcomes(
-        client,
-        jobs,
-        opts,
-        normalized_file_paths,
-        fail_fast_reason,
-        Some(Arc::clone(&sem)),
-        on_progress,
-    )
-    .await;
-
-    let post = {
-        let needs_repair_context =
-            opts.write && !opts.dry_run && opts.verify.is_some() && opts.verify_retries > 0;
-        let mut targets: Vec<ops::RepairTarget<'_>> = outcomes
-            .iter_mut()
-            .filter_map(|outcome| match outcome {
-                JobOutcome::File(file) => {
-                    let mut context = Vec::new();
-                    if needs_repair_context {
-                        context.extend(opts.context.iter().map(|(p, b)| (p.as_str(), b.as_str())));
-                        for entries in &file.extra_context {
-                            context.extend(entries.iter().map(|(p, b)| (p.as_str(), b.as_str())));
-                        }
-                    }
-                    Some(ops::RepairTarget {
-                        path: file.path.as_path(),
-                        report: &mut file.report,
-                        task: &file.task,
-                        client: &file.client,
-                        opts,
-                        context,
-                        temperature: file.temperature,
-                        max_tokens: file.max_tokens,
-                    })
-                }
-                JobOutcome::Json(_) => None,
-            })
-            .collect();
-        ops::commit_and_verify_with_retries(
-            &mut targets,
-            opts,
-            &sem,
-            None,
-            None,
-            None::<ops::ConfirmRepairFn>,
-            |path, content| Box::pin(ops::write_atomic(path, content)),
-        )
-        .await
-    };
-
-    BatchReport {
-        results: serialize_outcomes(outcomes),
-        verify: post.verify,
-        undo_saved: post.undo_saved,
-        commit: post.commit,
-        error: post.commit_error,
-    }
-}
-
-async fn execute_outcomes<P>(
-    client: &Client,
-    jobs: Vec<Job>,
-    opts: &RunOptions,
-    normalized_file_paths: Option<&[PathBuf]>,
     fail_fast_reason: &str,
     permits: Option<Arc<Semaphore>>,
     mut on_progress: Option<P>,
-) -> Vec<JobOutcome>
+) -> PreparedBatch
 where
     P: FnMut(ProgressEvent),
 {
@@ -929,12 +737,7 @@ where
                 Job::Gen { .. } => None,
             })
             .collect();
-        match normalized_file_paths {
-            Some(normalized) if normalized.len() == file_paths.len() => {
-                ops::duplicate_targets_from_normalized(&file_paths, normalized)
-            }
-            _ => ops::duplicate_targets(file_paths.iter().map(PathBuf::as_path)).await,
-        }
+        ops::duplicate_targets(file_paths.iter().map(PathBuf::as_path)).await
     } else {
         Vec::new()
     }
@@ -959,7 +762,7 @@ where
     let total = labels.len();
     let mut completed = 0usize;
     let mut failed_count = 0usize;
-    let outcomes: Vec<JobOutcome> = ops::run_unordered_in_order_with_stop_and_progress(
+    let items: Vec<PreparedItem> = ops::run_unordered_in_order_with_stop_and_progress(
         jobs.into_iter().zip(dups),
         concurrency,
         &stop,
@@ -969,7 +772,7 @@ where
             let sem = Arc::clone(&sem);
             async move {
                 let outcome = match job {
-                    Job::File { id, .. } if dup.is_some() => JobOutcome::Json(job_error_json(
+                    Job::File { id, .. } if dup.is_some() => PreparedItem::Done(job_error_json(
                         &id,
                         dup.map(|e| e.to_string()).unwrap_or_default(),
                         &crate::ErrorInfo::usage(),
@@ -997,12 +800,16 @@ where
                             max_cost,
                         };
                         match client.with_job_overrides(&job_overrides) {
-                            Err(e) => JobOutcome::Json(job_error_json(
+                            Err(e) => PreparedItem::Done(job_error_json(
                                 &id,
                                 format!("{e:#}"),
                                 &crate::ErrorInfo::from_anyhow(&e),
                             )),
                             Ok(job_client) => {
+                                let ctx_opts = ops::ContextOptions {
+                                    include_ignored,
+                                    allow_urls,
+                                };
                                 let mut ctx =
                                     Vec::with_capacity(opts.context.len() + context.len());
                                 ctx.extend(
@@ -1011,14 +818,11 @@ where
                                 match push_cached_context(
                                     &mut ctx,
                                     &context,
-                                    ops::ContextOptions {
-                                        include_ignored,
-                                        allow_urls,
-                                    },
+                                    ctx_opts,
                                     context_cache,
                                 ) {
                                     Err((err, info)) => {
-                                        JobOutcome::Json(job_error_json(&id, err, &info))
+                                        PreparedItem::Done(job_error_json(&id, err, &info))
                                     }
                                     Ok(()) => {
                                         let path = job.path.clone();
@@ -1037,16 +841,13 @@ where
                                         let extra_context = if needs_repair_context {
                                             collect_cached_context_arcs(
                                                 &context,
-                                                ops::ContextOptions {
-                                                    include_ignored,
-                                                    allow_urls,
-                                                },
+                                                ctx_opts,
                                                 context_cache,
                                             )
                                         } else {
                                             Vec::new()
                                         };
-                                        JobOutcome::File(Box::new(FileOutcome {
+                                        PreparedItem::File(Box::new(PreparedFile {
                                             id,
                                             path,
                                             task: job.task,
@@ -1083,12 +884,16 @@ where
                             max_cost,
                         };
                         match client.with_job_overrides(&job_overrides) {
-                            Err(e) => JobOutcome::Json(job_error_json(
+                            Err(e) => PreparedItem::Done(job_error_json(
                                 &id,
                                 format!("{e:#}"),
                                 &crate::ErrorInfo::from_anyhow(&e),
                             )),
                             Ok(job_client) => {
+                                let ctx_opts = ops::ContextOptions {
+                                    include_ignored,
+                                    allow_urls,
+                                };
                                 let mut ctx = Vec::with_capacity(
                                     req.context.len() + context.len() + opts.context.len(),
                                 );
@@ -1098,14 +903,11 @@ where
                                 match push_cached_context(
                                     &mut ctx,
                                     &context,
-                                    ops::ContextOptions {
-                                        include_ignored,
-                                        allow_urls,
-                                    },
+                                    ctx_opts,
                                     context_cache,
                                 ) {
                                     Err((err, info)) => {
-                                        JobOutcome::Json(job_error_json(&id, err, &info))
+                                        PreparedItem::Done(job_error_json(&id, err, &info))
                                     }
                                     Ok(()) => {
                                         ctx.extend(
@@ -1177,7 +979,7 @@ where
                                                 ),
                                             }
                                         };
-                                        JobOutcome::Json(v)
+                                        PreparedItem::Done(v)
                                     }
                                 }
                             }
@@ -1191,14 +993,14 @@ where
             }
         },
         |(job, _dup)| {
-            JobOutcome::Json(job_error_json(
+            PreparedItem::Done(job_error_json(
                 job.id(),
                 fail_fast_reason,
                 &crate::ErrorInfo::cancelled(),
             ))
         },
         on_progress.as_mut().map(|cb| {
-            move |idx: usize, outcome: &JobOutcome| {
+            move |idx: usize, outcome: &PreparedItem| {
                 completed += 1;
                 if !outcome.is_ok() {
                     failed_count += 1;
@@ -1213,7 +1015,237 @@ where
         }),
     )
     .await;
-    outcomes
+    PreparedBatch { items, sem }
+}
+
+/// Phase 2: optionally check file freshness, write changed files atomically,
+/// run `verify`, and roll back written files on verification failure.
+pub(crate) async fn commit(
+    mut prepared: PreparedBatch,
+    opts: &RunOptions,
+    check_stale: bool,
+) -> BatchReport {
+    if opts.write && !opts.dry_run && check_stale {
+        let mut any_stale = false;
+        for item in &mut prepared.items {
+            if let PreparedItem::File(file) = item {
+                if file.report.ok && file.report.changed {
+                    if let Some(err) =
+                        ops::check_file_stale(&file.path, file.report.original()).await
+                    {
+                        file.report.ok = false;
+                        file.report.error = Some(err);
+                        any_stale = true;
+                    }
+                }
+            }
+        }
+        if any_stale && (opts.verify.is_some() || opts.auto_commit) {
+            return prepared.into_report();
+        }
+    }
+
+    let post = {
+        let needs_repair_context =
+            opts.write && !opts.dry_run && opts.verify.is_some() && opts.verify_retries > 0;
+        let mut targets: Vec<ops::RepairTarget<'_>> = prepared
+            .items
+            .iter_mut()
+            .filter_map(|item| match item {
+                PreparedItem::File(file) => {
+                    let mut context = Vec::new();
+                    if needs_repair_context {
+                        context.extend(opts.context.iter().map(|(p, b)| (p.as_str(), b.as_str())));
+                        for entries in &file.extra_context {
+                            context.extend(entries.iter().map(|(p, b)| (p.as_str(), b.as_str())));
+                        }
+                    }
+                    Some(ops::RepairTarget {
+                        path: file.path.as_path(),
+                        report: &mut file.report,
+                        task: &file.task,
+                        client: &file.client,
+                        opts,
+                        context,
+                        temperature: file.temperature,
+                        max_tokens: file.max_tokens,
+                    })
+                }
+                PreparedItem::Done(_) => None,
+            })
+            .collect();
+        ops::commit_and_verify_with_retries(
+            &mut targets,
+            opts,
+            &prepared.sem,
+            None,
+            None,
+            None::<ops::ConfirmRepairFn>,
+            |path, content| Box::pin(ops::write_atomic(path, content)),
+        )
+        .await
+    };
+
+    BatchReport {
+        results: prepared.into_results(),
+        verify: post.verify,
+        undo_saved: post.undo_saved,
+        commit: post.commit,
+        error: post.commit_error,
+    }
+}
+
+/// Run all jobs and optionally verify + roll back all written files if `opts.verify` is set.
+pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> BatchReport {
+    let prepared = prepare(client, jobs, opts, "skipped due to --fail-fast", None).await;
+    commit(prepared, opts, false).await
+}
+
+/// Like [`run_with_report`], invoking `on_progress` as each job resolves
+/// (including jobs skipped due to `--fail-fast`).
+pub async fn run_with_report_with_progress<P>(
+    client: &Client,
+    jobs: Vec<Job>,
+    opts: &RunOptions,
+    on_progress: P,
+) -> BatchReport
+where
+    P: FnMut(ProgressEvent),
+{
+    let prepared = prepare_with_progress(
+        client,
+        jobs,
+        opts,
+        "skipped due to --fail-fast",
+        None,
+        Some(on_progress),
+    )
+    .await;
+    commit(prepared, opts, false).await
+}
+
+/// Run all jobs with writes deferred, invoke `confirm` on the resulting file
+/// reports (skipped in `--dry-run`), write only the approved files atomically,
+/// and optionally verify + roll back written files if `opts.verify` is set.
+pub async fn run_with_confirm<F>(
+    client: &Client,
+    jobs: Vec<Job>,
+    opts: &RunOptions,
+    mut confirm: F,
+) -> BatchReport
+where
+    F: FnMut(&[(&Path, &FileReport)]) -> Vec<bool>,
+{
+    run_with_confirm_with_progress(
+        client,
+        jobs,
+        opts,
+        |entries| {
+            let selected = confirm(entries);
+            Box::pin(async move { selected })
+        },
+        None::<fn(ProgressEvent)>,
+    )
+    .await
+}
+
+/// Like [`run_with_confirm`], invoking `on_progress` as each job resolves
+/// before invoking `confirm`.
+pub async fn run_with_confirm_with_progress<F, P>(
+    client: &Client,
+    jobs: Vec<Job>,
+    opts: &RunOptions,
+    mut confirm: F,
+    on_progress: Option<P>,
+) -> BatchReport
+where
+    F: for<'a> FnMut(&'a [(&'a Path, &'a FileReport)]) -> futures::future::BoxFuture<'a, Vec<bool>>,
+    P: FnMut(ProgressEvent),
+{
+    let gen_opts = RunOptions {
+        write: false,
+        check_duplicates: true,
+        verify: None,
+        ..opts.clone()
+    };
+    let mut prepared = prepare_with_progress(
+        client,
+        jobs,
+        &gen_opts,
+        "skipped due to --fail-fast",
+        None,
+        on_progress,
+    )
+    .await;
+
+    let post = if opts.dry_run || ops::shutdown_signal(opts.shutdown.as_ref()).is_some() {
+        ops::PostWriteOutcome::default()
+    } else {
+        let selected = {
+            let readonly: Vec<(&Path, &FileReport)> = prepared
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    PreparedItem::File(file) => Some((file.path.as_path(), &file.report)),
+                    PreparedItem::Done(_) => None,
+                })
+                .collect();
+            confirm(&readonly).await
+        };
+        let mut commit_opts = opts.clone();
+        commit_opts.write = true;
+        let needs_repair_context =
+            !commit_opts.dry_run && commit_opts.verify.is_some() && commit_opts.verify_retries > 0;
+        let mut targets: Vec<ops::RepairTarget<'_>> = prepared
+            .items
+            .iter_mut()
+            .filter_map(|item| match item {
+                PreparedItem::File(file) => {
+                    let mut context = Vec::new();
+                    if needs_repair_context {
+                        context.extend(
+                            commit_opts
+                                .context
+                                .iter()
+                                .map(|(p, b)| (p.as_str(), b.as_str())),
+                        );
+                        for entries in &file.extra_context {
+                            context.extend(entries.iter().map(|(p, b)| (p.as_str(), b.as_str())));
+                        }
+                    }
+                    Some(ops::RepairTarget {
+                        path: file.path.as_path(),
+                        report: &mut file.report,
+                        task: &file.task,
+                        client: &file.client,
+                        opts: &commit_opts,
+                        context,
+                        temperature: file.temperature,
+                        max_tokens: file.max_tokens,
+                    })
+                }
+                PreparedItem::Done(_) => None,
+            })
+            .collect();
+        ops::commit_and_verify_with_retries(
+            &mut targets,
+            &commit_opts,
+            &prepared.sem,
+            None,
+            Some(&selected),
+            Some(&mut confirm),
+            |path, content| Box::pin(ops::write_atomic(path, content)),
+        )
+        .await
+    };
+
+    BatchReport {
+        results: prepared.into_results(),
+        verify: post.verify,
+        undo_saved: post.undo_saved,
+        commit: post.commit,
+        error: post.commit_error,
+    }
 }
 
 fn job_error_json(id: &Value, msg: impl Into<String>, info: &crate::ErrorInfo) -> Value {

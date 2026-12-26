@@ -2461,98 +2461,93 @@ pub async fn run_in_memory_job(
     }
 }
 
-/// Run every job concurrently, then (if asked) write all changes, verify once,
-/// and roll every write back on verification failure.
-pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> RunReport {
-    run_jobs_with_normalized(client, jobs, opts, None, None).await
+/// Output of Phase 1 (`prepare_jobs`): inference completed without touching disk.
+pub(crate) struct PreparedJobs {
+    client: Client,
+    jobs: Vec<(PathBuf, FileTask)>,
+    pub(crate) files: Vec<FileReport>,
+    usage: Usage,
+    sem: Arc<Semaphore>,
+    dry_run: bool,
+    shutdown: Option<ShutdownRx>,
+    started: Instant,
 }
 
-/// Like [`run_jobs`], invoking `on_progress` as each file job completes.
-pub async fn run_jobs_with_progress<P>(
+impl PreparedJobs {
+    pub(crate) fn has_changes(&self) -> bool {
+        self.files.iter().any(|f| f.ok && f.changed)
+    }
+
+    pub(crate) fn changed_paths(&self) -> Vec<PathBuf> {
+        self.files
+            .iter()
+            .filter(|f| f.ok && f.changed)
+            .map(|f| PathBuf::from(&f.path))
+            .collect()
+    }
+
+    pub(crate) fn into_report(self) -> RunReport {
+        let ok =
+            shutdown_signal(self.shutdown.as_ref()).is_none() && self.files.iter().all(|f| f.ok);
+        RunReport {
+            ok,
+            dry_run: self.dry_run,
+            files: self.files,
+            verify: None,
+            commit: None,
+            error: None,
+            usage: self.usage,
+            wall_ms: self.started.elapsed().as_millis() as u64,
+            undo_saved: false,
+        }
+    }
+}
+
+/// Check whether `path` on disk still matches the pre-inference snapshot.
+/// Returns a human-readable conflict message if the file changed or cannot be read.
+pub(crate) async fn check_file_stale(
+    path: &Path,
+    expected_original: Option<&str>,
+) -> Option<String> {
+    let expected = expected_original?;
+    match tokio::fs::read_to_string(path).await {
+        Ok(current) if current == expected => None,
+        Ok(_) => Some(format!(
+            "stale file conflict: {} changed on disk during inference",
+            path.display()
+        )),
+        Err(e) => Some(format!(
+            "stale file conflict: {} could not be verified on disk before write: {e}",
+            path.display()
+        )),
+    }
+}
+
+/// Phase 1: check duplicates, read target files, resolve edit ranges, and call
+/// the remote LLM without writing anything to disk.
+pub(crate) async fn prepare_jobs(
     client: &Client,
     jobs: &[FileJob],
     opts: &RunOptions,
-    on_progress: P,
-) -> RunReport
-where
-    P: FnMut(ProgressEvent),
-{
-    run_jobs_with_normalized_and_writer(
-        client,
-        jobs,
-        opts,
-        None,
-        None,
-        |path, content| Box::pin(write_atomic(path, content)),
-        Some(on_progress),
-    )
-    .await
-}
-
-pub(crate) async fn run_jobs_with_normalized(
-    client: &Client,
-    jobs: &[FileJob],
-    opts: &RunOptions,
-    normalized_paths: Option<&[PathBuf]>,
     permits: Option<Arc<Semaphore>>,
-) -> RunReport {
-    run_jobs_with_normalized_and_writer(
-        client,
-        jobs,
-        opts,
-        normalized_paths,
-        permits,
-        |path, content| Box::pin(write_atomic(path, content)),
-        None::<fn(ProgressEvent)>,
-    )
-    .await
+) -> PreparedJobs {
+    prepare_jobs_with_progress(client, jobs, opts, permits, None::<fn(ProgressEvent)>).await
 }
 
-#[cfg(test)]
-async fn run_jobs_with_writer<F>(
+async fn prepare_jobs_with_progress<P>(
     client: &Client,
     jobs: &[FileJob],
     opts: &RunOptions,
-    writer: F,
-) -> RunReport
-where
-    F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
-{
-    run_jobs_with_normalized_and_writer(
-        client,
-        jobs,
-        opts,
-        None,
-        None,
-        writer,
-        None::<fn(ProgressEvent)>,
-    )
-    .await
-}
-
-async fn run_jobs_with_normalized_and_writer<F, P>(
-    client: &Client,
-    jobs: &[FileJob],
-    opts: &RunOptions,
-    normalized_paths: Option<&[PathBuf]>,
     permits: Option<Arc<Semaphore>>,
-    writer: F,
     mut on_progress: Option<P>,
-) -> RunReport
+) -> PreparedJobs
 where
-    F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
     P: FnMut(ProgressEvent),
 {
     let started = Instant::now();
     // Writing one file from two jobs would race; refuse the later duplicates.
     let dups = if opts.write || opts.check_duplicates {
-        match normalized_paths {
-            Some(normalized) if normalized.len() == jobs.len() => {
-                let paths: Vec<PathBuf> = jobs.iter().map(|j| j.path.clone()).collect();
-                duplicate_targets_from_normalized(&paths, normalized)
-            }
-            _ => duplicate_targets(jobs.iter().map(|j| j.path.as_path())).await,
-        }
+        duplicate_targets(jobs.iter().map(|j| j.path.as_path())).await
     } else {
         vec![None; jobs.len()]
     };
@@ -2561,7 +2556,7 @@ where
     let total = jobs.len();
     let mut completed = 0usize;
     let mut failed_count = 0usize;
-    let mut files: Vec<FileReport> = run_unordered_in_order_with_progress(
+    let files: Vec<FileReport> = run_unordered_in_order_with_progress(
         0..jobs.len(),
         concurrency,
         opts.shutdown.clone(),
@@ -2605,6 +2600,59 @@ where
         }
     }
 
+    PreparedJobs {
+        client: client.clone(),
+        jobs: jobs
+            .iter()
+            .map(|j| (j.path.clone(), j.task.clone()))
+            .collect(),
+        files,
+        usage,
+        sem,
+        dry_run: opts.dry_run,
+        shutdown: opts.shutdown.clone(),
+        started,
+    }
+}
+
+/// Phase 2: optionally check file freshness, write changed files atomically,
+/// run `verify`, and roll back on verification failure.
+pub(crate) async fn commit_jobs(
+    prepared: PreparedJobs,
+    opts: &RunOptions,
+    check_stale: bool,
+) -> RunReport {
+    commit_jobs_with_writer(prepared, opts, check_stale, |path, content| {
+        Box::pin(write_atomic(path, content))
+    })
+    .await
+}
+
+async fn commit_jobs_with_writer<F>(
+    mut prepared: PreparedJobs,
+    opts: &RunOptions,
+    check_stale: bool,
+    writer: F,
+) -> RunReport
+where
+    F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
+{
+    if opts.write && !opts.dry_run && check_stale {
+        let mut any_stale = false;
+        for ((path, _), f) in prepared.jobs.iter().zip(prepared.files.iter_mut()) {
+            if f.ok && f.changed {
+                if let Some(err) = check_file_stale(path, f.original()).await {
+                    f.ok = false;
+                    f.error = Some(err);
+                    any_stale = true;
+                }
+            }
+        }
+        if any_stale && (opts.verify.is_some() || opts.auto_commit) {
+            return prepared.into_report();
+        }
+    }
+
     let post = {
         let needs_repair_context =
             opts.write && !opts.dry_run && opts.verify.is_some() && opts.verify_retries > 0;
@@ -2616,14 +2664,15 @@ where
         } else {
             Vec::new()
         };
-        let mut targets: Vec<RepairTarget<'_>> = jobs
+        let mut targets: Vec<RepairTarget<'_>> = prepared
+            .jobs
             .iter()
-            .zip(files.iter_mut())
-            .map(|(job, report)| RepairTarget {
-                path: job.path.as_path(),
+            .zip(prepared.files.iter_mut())
+            .map(|((path, task), report)| RepairTarget {
+                path: path.as_path(),
                 report,
-                task: &job.task,
-                client,
+                task,
+                client: &prepared.client,
                 opts,
                 context: opts_context.clone(),
                 temperature: opts.temperature,
@@ -2633,8 +2682,8 @@ where
         commit_and_verify_with_retries(
             &mut targets,
             opts,
-            &sem,
-            Some(&mut usage),
+            &prepared.sem,
+            Some(&mut prepared.usage),
             None,
             None::<ConfirmRepairFn>,
             writer,
@@ -2643,20 +2692,55 @@ where
     };
 
     let ok = shutdown_signal(opts.shutdown.as_ref()).is_none()
-        && files.iter().all(|f| f.ok)
+        && prepared.files.iter().all(|f| f.ok)
         && post.verify.as_ref().is_none_or(|v| v.passed)
         && post.commit_error.is_none();
     RunReport {
         ok,
-        dry_run: opts.dry_run,
-        files,
+        dry_run: prepared.dry_run,
+        files: prepared.files,
         verify: post.verify,
         commit: post.commit,
         error: post.commit_error,
-        usage,
-        wall_ms: started.elapsed().as_millis() as u64,
+        usage: prepared.usage,
+        wall_ms: prepared.started.elapsed().as_millis() as u64,
         undo_saved: post.undo_saved,
     }
+}
+
+/// Run every job concurrently, then (if asked) write all changes, verify once,
+/// and roll every write back on verification failure.
+pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> RunReport {
+    let prepared = prepare_jobs(client, jobs, opts, None).await;
+    commit_jobs(prepared, opts, false).await
+}
+
+/// Like [`run_jobs`], invoking `on_progress` as each file job completes.
+pub async fn run_jobs_with_progress<P>(
+    client: &Client,
+    jobs: &[FileJob],
+    opts: &RunOptions,
+    on_progress: P,
+) -> RunReport
+where
+    P: FnMut(ProgressEvent),
+{
+    let prepared = prepare_jobs_with_progress(client, jobs, opts, None, Some(on_progress)).await;
+    commit_jobs(prepared, opts, false).await
+}
+
+#[cfg(test)]
+async fn run_jobs_with_writer<F>(
+    client: &Client,
+    jobs: &[FileJob],
+    opts: &RunOptions,
+    writer: F,
+) -> RunReport
+where
+    F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
+{
+    let prepared = prepare_jobs(client, jobs, opts, None).await;
+    commit_jobs_with_writer(prepared, opts, false, writer).await
 }
 
 const MAX_CONTEXT_FILES: usize = 64;
@@ -5355,6 +5439,182 @@ mod tests {
         assert_eq!(reqs[0]["max_tokens"], 77);
         assert_ne!(reqs[1]["max_tokens"], 77);
         assert!(reqs[1]["max_tokens"].as_u64().unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn commit_jobs_detects_stale_file_conflict_without_clobbering() {
+        let client = spawn_edit_stub("model-output\n", None);
+
+        // Non-verify: stale file fails without clobbering; fresh file still writes.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let fresh = dir.path().join("fresh.txt");
+            let stale = dir.path().join("stale.txt");
+            std::fs::write(&fresh, "orig-fresh\n").unwrap();
+            std::fs::write(&stale, "orig-stale\n").unwrap();
+            let jobs = vec![
+                FileJob {
+                    path: fresh.clone(),
+                    task: FileTask::Edit {
+                        instruction: "update".into(),
+                        lines: None,
+                        regex: None,
+                        symbol: None,
+                        system: None,
+                        no_instructions: false,
+                        skip_safety_guards: false,
+                    },
+                },
+                FileJob {
+                    path: stale.clone(),
+                    task: FileTask::Edit {
+                        instruction: "update".into(),
+                        lines: None,
+                        regex: None,
+                        symbol: None,
+                        system: None,
+                        no_instructions: false,
+                        skip_safety_guards: false,
+                    },
+                },
+            ];
+            let opts = RunOptions {
+                write: true,
+                concurrency: 2,
+                ..Default::default()
+            };
+            let prepared = prepare_jobs(&client, &jobs, &opts, None).await;
+            // External edit between prepare and commit.
+            std::fs::write(&stale, "external-newer\n").unwrap();
+
+            let report = commit_jobs(prepared, &opts, true).await;
+            assert!(!report.ok);
+            assert!(report.files[0].ok && report.files[0].written);
+            assert!(!report.files[1].ok && !report.files[1].written);
+            assert!(report.files[1]
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("stale file conflict"));
+            assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "model-output\n");
+            assert_eq!(std::fs::read_to_string(&stale).unwrap(), "external-newer\n");
+        }
+
+        // Verify set: staleness conflict aborts all writes and skips verify.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let fresh = dir.path().join("fresh.txt");
+            let stale = dir.path().join("stale.txt");
+            std::fs::write(&fresh, "orig-fresh\n").unwrap();
+            std::fs::write(&stale, "orig-stale\n").unwrap();
+            let jobs = vec![
+                FileJob {
+                    path: fresh.clone(),
+                    task: FileTask::Edit {
+                        instruction: "update".into(),
+                        lines: None,
+                        regex: None,
+                        symbol: None,
+                        system: None,
+                        no_instructions: false,
+                        skip_safety_guards: false,
+                    },
+                },
+                FileJob {
+                    path: stale.clone(),
+                    task: FileTask::Edit {
+                        instruction: "update".into(),
+                        lines: None,
+                        regex: None,
+                        symbol: None,
+                        system: None,
+                        no_instructions: false,
+                        skip_safety_guards: false,
+                    },
+                },
+            ];
+            let opts = RunOptions {
+                write: true,
+                verify: Some("exit 0".into()),
+                verify_timeout: Duration::from_secs(10),
+                concurrency: 2,
+                ..Default::default()
+            };
+            let prepared = prepare_jobs(&client, &jobs, &opts, None).await;
+            std::fs::write(&stale, "external-newer\n").unwrap();
+
+            let report = commit_jobs(prepared, &opts, true).await;
+            assert!(!report.ok);
+            assert!(
+                report.verify.is_none(),
+                "verify must not run on stale state"
+            );
+            assert!(!report.files[0].written);
+            assert!(!report.files[1].ok && !report.files[1].written);
+            assert!(report.files[1]
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("stale file conflict"));
+            assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "orig-fresh\n");
+            assert_eq!(std::fs::read_to_string(&stale).unwrap(), "external-newer\n");
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_and_commit_rolls_back_on_failed_verify() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, "orig-a\n").unwrap();
+        std::fs::write(&b, "orig-b\n").unwrap();
+        let jobs = vec![
+            FileJob {
+                path: a.clone(),
+                task: FileTask::Edit {
+                    instruction: "update".into(),
+                    lines: None,
+                    regex: None,
+                    symbol: None,
+                    system: None,
+                    no_instructions: false,
+                    skip_safety_guards: false,
+                },
+            },
+            FileJob {
+                path: b.clone(),
+                task: FileTask::Edit {
+                    instruction: "update".into(),
+                    lines: None,
+                    regex: None,
+                    symbol: None,
+                    system: None,
+                    no_instructions: false,
+                    skip_safety_guards: false,
+                },
+            },
+        ];
+        let client = spawn_edit_stub("updated\n", None);
+        let opts = RunOptions {
+            write: true,
+            verify: Some("exit 1".into()),
+            verify_timeout: Duration::from_secs(10),
+            concurrency: 2,
+            ..Default::default()
+        };
+        let prepared = prepare_jobs(&client, &jobs, &opts, None).await;
+        // Phase 1 must not touch disk.
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "orig-a\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "orig-b\n");
+
+        let report = commit_jobs(prepared, &opts, true).await;
+        assert!(!report.ok);
+        assert!(!report.verify.as_ref().unwrap().passed);
+        for f in &report.files {
+            assert!(f.ok && f.changed && !f.written && f.reverted);
+        }
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "orig-a\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "orig-b\n");
     }
 
     #[tokio::test]
