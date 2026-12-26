@@ -85,11 +85,11 @@ Useful flags:
 - `--verify-timeout SECS`: seconds before `--verify` is killed (default `600`; applies to `edit`, `fill`, `batch`, and `mcp`).
 - `--verify-retries N`: opt-in bounded repair retries (`0`-`5`, default `0`; requires `--verify`; CLI `edit`, `fill`, and `batch`). When `--verify` fails, feeds the failed candidate and verification `output_tail` back to the model, writes atomically, and re-runs `--verify`, enforcing `--max-cost` and shutdown signals before every attempt; saves one undo snapshot on pass or rolls back every touched file to its pre-run content on final failure.
 - `--confirm` (on `edit`, `fill`, and `batch`): interactively review each changed file's diff and prompt `[y/N/a/q]` on stderr before writing approved files atomically (requires a TTY on stdin; conflicts with `--write`, `--json`, `fill --watch`, `edit -`, `fill -`, `edit -i -`, and stdin `batch`; combinable with `--verify`).
-- `--require-clean-git` (on `edit`, `fill`, and `batch`; or `require_clean_git = true` in `.mercury.toml`): before writing, run `git status --porcelain -- <targets>` and abort if any target has uncommitted or untracked changes.
-- `--no-undo` (on `edit`, `fill`, and `batch`; or `undo = false` in `.mercury.toml`): skip saving a pre-write undo snapshot for this run (enabled by default on `--write` runs).
-- `undo [--dry-run] [--force] [--json]`: restore files modified by the most recent unconsumed write run (`edit`, `fill`, or `batch`) in the current workspace from `$XDG_STATE_HOME/mercury/undo/` (or `~/.local/state/mercury/undo/`). Refuses to overwrite files modified on disk after mercury wrote them unless `--force` is passed.
+- `--require-clean-git` (on `edit`, `fill`, `batch`, and `gen --output`; or `require_clean_git = true` in `.mercury.toml`): before writing, run `git status --porcelain -- <targets>` and abort with `dirty_git` if any target has uncommitted or untracked changes. Rejected with exit code `2` on `gen` without `--output`.
+- `--no-undo` (on `edit`, `fill`, `batch`, and `gen --output`; or `undo = false` in `.mercury.toml`): skip saving a pre-write undo snapshot for this run (enabled by default on `--write` and `gen --output` runs). Rejected with exit code `2` on `gen` without `--output`.
+- `undo [--dry-run] [--force] [--json]`: restore files modified or remove newly created files from the most recent unconsumed write run (`edit`, `fill`, `batch`, or `gen --output`) in the current workspace from `$XDG_STATE_HOME/mercury/undo/` (or `~/.local/state/mercury/undo/`). Refuses to overwrite or delete files modified on disk after mercury wrote them unless `--force` is passed. Under `--json`, `UndoReport` includes an optional `removed` array (omitted when empty) alongside `restored`.
 - `gen --schema SCHEMA_OR_FILE`: enforce structured JSON output matching a JSON Schema (file path or inline JSON object; conflicts with `--code` and `--stream`).
-- `gen -o` / `--output PATH`: write complete, non-empty generated output atomically to a file (conflicts with `--stream`).
+- `gen -o` / `--output PATH`: write complete, non-empty generated output atomically to a file (conflicts with `--stream`; honors `--require-clean-git`, `--no-undo`, and `.mercury.toml` `require_clean_git` / `undo` settings).
 - `gen --stream`: stream tokens as plain text (SSE). Cannot be combined with `--code`, `--schema`, `--json`, `--output`, or `--dry-run`.
 - `gen --continue` / `gen --cid ID` (alias `--conversation ID`): continue the latest or a specific `mercury gen` conversation thread stored privately (`0o600` on Unix, secret-redacted) in `$XDG_STATE_HOME/mercury/conversations.jsonl` (`MERCURY_CONVERSATIONS_FILE`). History is opt-in: nothing is saved unless config sets `history = true` (otherwise `--continue` / `--cid` exit `2`), and `--no-log` / `MERCURY_NO_LOG=1` skip saving even when it is on. Surfaces `conversation_id` in stderr stats and `--json` output; `--dry-run` previews replayed turns without writing.
 - `--json`: emit a structured report on stdout—per-file `ok`, `changed`, `written`, `reverted`, `diff`, `error`, plus `usage` (tokens, `cost_usd`) and `verify` (command, `passed`, `output_tail`). Supported on all commands except `completions`, `gen --stream`, and `mcp`.
@@ -280,12 +280,12 @@ Read-only offline inspection tool that takes no parameters (`{}`) and returns a 
 
 #### `mercury_undo`
 
-Restore files modified by the most recent unconsumed `mercury` write run (`edit`, `fill`, or `batch`) in this workspace from the local undo snapshot. Acquires the exclusive workspace lock when `dry_run` is `false` so rollback cannot race with concurrent MCP writes. Refuses to overwrite files modified on disk after `mercury` wrote them unless `force` is `true`.
+Restore files modified or remove newly created files from the most recent unconsumed `mercury` write run (`edit`, `fill`, `batch`, or `gen --output`) in this workspace from the local undo snapshot. Acquires the exclusive workspace lock when `dry_run` is `false` so rollback cannot race with concurrent MCP writes. Refuses to overwrite or delete files modified on disk after `mercury` wrote them unless `force` is `true`. Returns `UndoReport` with an optional `removed` array (omitted when empty) alongside `restored`.
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `force` | `boolean` | no | `false` | Overwrite files even if they changed on disk after `mercury` wrote them (CLI: `--force`). |
-| `dry_run` | `boolean` | no | `false` | Validate drift and preview restored paths without modifying files or consuming the snapshot (CLI: `--dry-run`). |
+| `force` | `boolean` | no | `false` | Overwrite or remove files even if they changed on disk after `mercury` wrote them (CLI: `--force`). |
+| `dry_run` | `boolean` | no | `false` | Validate drift and preview restored/removed paths without modifying files or consuming the snapshot (CLI: `--dry-run`). |
 
 ## Writing good instructions
 

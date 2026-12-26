@@ -1594,6 +1594,39 @@ pub async fn commit_selected_writes(
     .await
 }
 
+async fn save_undo_snapshot_entries(
+    command: &str,
+    snapshot_entries: Vec<crate::undo::UndoFileEntry>,
+) {
+    if snapshot_entries.is_empty() {
+        return;
+    }
+    if let (Some(undo_dir), Ok(cwd)) = (crate::config::default_undo_dir(), std::env::current_dir())
+    {
+        let workspace_root = crate::undo::resolve_workspace_root(&cwd);
+        if let Err(err) =
+            crate::undo::save_snapshot(&undo_dir, &workspace_root, command, snapshot_entries).await
+        {
+            eprintln!("mercury: warning: failed to save undo snapshot: {err:#}");
+        }
+    }
+}
+
+/// Record a single-file undo snapshot (e.g. for `mercury gen --output`).
+pub async fn save_single_file_undo_snapshot(
+    command: &str,
+    path: &Path,
+    original: Option<String>,
+    new_content: &str,
+) {
+    let entry = crate::undo::UndoFileEntry {
+        path: normalize_target_path(path),
+        original,
+        post_write_hash: crate::undo::content_hash(new_content.as_bytes()),
+    };
+    save_undo_snapshot_entries(command, vec![entry]).await;
+}
+
 async fn save_undo_snapshot_if_enabled(
     entries: &[(&Path, &FileReport)],
     opts: &RunOptions,
@@ -1622,23 +1655,11 @@ async fn save_undo_snapshot_if_enabled(
         let new_content = report.new_content.as_deref().unwrap_or_default();
         snapshot_entries.push(crate::undo::UndoFileEntry {
             path: canonical,
-            original: original.to_string(),
+            original: Some(original.to_string()),
             post_write_hash: crate::undo::content_hash(new_content.as_bytes()),
         });
     }
-    if !snapshot_entries.is_empty() {
-        if let (Some(undo_dir), Ok(cwd)) =
-            (crate::config::default_undo_dir(), std::env::current_dir())
-        {
-            let workspace_root = crate::undo::resolve_workspace_root(&cwd);
-            if let Err(err) =
-                crate::undo::save_snapshot(&undo_dir, &workspace_root, command, snapshot_entries)
-                    .await
-            {
-                eprintln!("mercury: warning: failed to save undo snapshot: {err:#}");
-            }
-        }
-    }
+    save_undo_snapshot_entries(command, snapshot_entries).await;
 }
 
 /// Target file and task metadata needed to re-run a repair pass after a failed `--verify`.
