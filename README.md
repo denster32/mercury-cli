@@ -1,9 +1,9 @@
 # mercury
 
-# Undo: restore files from the most recent write run in this workspace (edit/fill/batch).
-mercury undo                                                       # restores files atomically; refuses if files changed on disk since mercury wrote them
-mercury undo --dry-run --json                                      # preview paths that would be restored without touching disk
-mercury undo --force                                               # override post-write drift checks and restore anyway
+# Undo: restore overwritten files or remove newly created files from the most recent write run in this workspace (edit/fill/batch/gen --output).
+mercury undo                                                       # restores/removes files atomically; refuses if files changed on disk since mercury wrote them
+mercury undo --dry-run --json                                      # preview paths that would be restored or removed without touching disk
+mercury undo --force                                               # override post-write drift checks and restore/remove anyway
 
 **A fast, cheap code worker that other AI agents call.**
 
@@ -16,7 +16,7 @@ mercury edit src/**/*.rs -i "replace log::info! with tracing::info!" --verify "c
 
 - **Diffusion first, never locked in.** Any OpenAI-compatible `/chat/completions` endpoint works. Built-in presets: a local diffusion LLM (LLaDA 2.1 via SGLang), hosted LLaDA 2.1 on ZenMux, and a cheap autoregressive fallback on OpenRouter. `auto` tries them in order.
 - **Built for agents.** Non-interactive, `--json` everywhere, stdin input, documented exit codes, and an **MCP server** (`mercury mcp`) so agents get native `mercury_edit` / `mercury_fill` / `mercury_generate` / `mercury_batch` / `mercury_undo` tools.
-- **Safe by default.** Shows diffs unless you pass `--write` (or `--confirm` to review and approve each file interactively). `--verify CMD` rolls back *every* file if the check fails. `--write` runs save pre-write undo snapshots (`mercury undo`, opt out with `--no-undo`), and `--require-clean-git` protects uncommitted git work. Truncated or empty model output is never applied. Writes are atomic.
+- **Safe by default.** Shows diffs unless you pass `--write` (or `--confirm` to review and approve each file interactively). `--verify CMD` rolls back *every* file if the check fails. `--write` and `gen --output` runs save pre-write undo snapshots (`mercury undo` restores overwritten files and removes newly created ones; opt out with `--no-undo`), and `--require-clean-git` protects uncommitted git work. Truncated or empty model output is never applied. Writes are atomic.
 - **Cost-aware.** Each call reports tokens, latency, tokens/sec and USD cost; `--max-cost` caps spend for an invocation.
 
 ## Install
@@ -78,7 +78,7 @@ mercury fill --watch --write --interval-ms 400 src/                 # poll for s
 cat src/lib.rs | mercury fill - --filename src/lib.rs                      # stdin filter mode: writes filled code to stdout
 
 # Gen: free-form generation (prompt from the argument or stdin).
-mercury gen --schema user_fixtures.schema.json -o fixtures.json "20 realistic JSON user fixtures with name, email, signup_date"  # structured JSON written atomically (-o/--output)
+mercury gen --schema user_fixtures.schema.json -o fixtures.json "20 realistic JSON user fixtures with name, email, signup_date"  # structured JSON written atomically (-o/--output; honors --require-clean-git and --no-undo)
 git diff | mercury gen "write a conventional commit message for this diff"
 mercury gen --code "a Rust fn that parses ISO-8601 durations" -c src/time.rs --no-instructions
 mercury gen --stream "explain this stack trace" < trace.txt        # print tokens as they arrive (incompatible with --code, --schema, --json, --output, --dry-run)
@@ -97,8 +97,8 @@ mercury batch jobs.jsonl --write --fail-fast --failed-out failed.jsonl  # stop d
 # Inspect, benchmark, request logs, and shell completions.
 mercury providers                                                  # pricing, timeouts, key env vars, and profiles (-v/--verbose shows extra & profile params; --models queries live /models; --json includes full metadata)
 mercury providers --verbose
-mercury providers --models                                         # append live model summaries for ready providers (default `providers` stays offline)
-mercury models                                                     # list live models from GET {base_url}/models across ready providers (-p/--provider, repeatable -q/--query substring filter, --json)
+mercury providers --models                                         # append live model summaries for ready providers (warns if configured model is absent; exits 0 ok / 4 partial / 1 all failed or unready; default `providers` stays offline)
+mercury models                                                     # list live models from GET {base_url}/models across ready providers (-p/--provider, repeatable -q/--query substring filter, --json with structured ErrorInfo fields on error rows)
 mercury models -p local -q llama                                   # filter models on one provider by case-insensitive substring
 mercury config                                                     # show merged settings, [logging], instructions (-v for full text), sources, and redacted provider config (alias: mercury config show)
 mercury config path                                                # show resolved global/project/explicit config file paths offline
@@ -206,8 +206,8 @@ default = "auto"                          # or a provider name
 fallback = ["local", "zenmux", "openrouter"]
 concurrency = 8
 max_cost_usd = 0.50
-require_clean_git = false                 # refuse --write if target files have uncommitted/untracked git changes
-undo = true                               # save pre-write undo snapshots under $XDG_STATE_HOME/mercury/undo/
+require_clean_git = false                 # refuse --write and gen --output if target files have uncommitted/untracked git changes
+undo = true                               # save pre-write undo snapshots under $XDG_STATE_HOME/mercury/undo/ (supports restoring overwrites and removing newly created gen --output files)
 instructions = "Use anyhow::Context for IO errors."  # optional inline project rules
 instructions_file = "CONVENTIONS.md"                 # optional file (`~/` or resolved relative to this config)
 
