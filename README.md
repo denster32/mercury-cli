@@ -20,7 +20,7 @@ mercury edit src/**/*.rs -i "replace log::info! with tracing::info!" --verify "c
 
 - **Diffusion first, never locked in.** Any OpenAI-compatible `/chat/completions` endpoint works. Built-in presets: a local diffusion LLM (LLaDA 2.1 via SGLang), hosted LLaDA 2.1 on ZenMux, and a cheap autoregressive fallback on OpenRouter. `auto` tries them in order.
 - **Built for agents.** Non-interactive, `--json` everywhere, stdin input, documented exit codes, and an **MCP server** (`mercury mcp`) so agents get native `mercury_edit` / `mercury_fill` / `mercury_generate` / `mercury_batch` / `mercury_undo` tools.
-- **Safe by default.** Shows diffs unless you pass `--write` (or `--confirm` to review and approve each file interactively). `--verify CMD` rolls back *every* file if the check fails. `--write` and `gen --output` runs save pre-write undo snapshots (`mercury undo` restores overwritten files and removes newly created ones; opt out with `--no-undo`), and `--require-clean-git` protects uncommitted git work. Truncated or empty model output is never applied. Writes are atomic.
+- **Safe by default.** Shows diffs unless you pass `--write` (or `--confirm` to review and approve each file interactively). `--verify CMD` rolls back *every* file if the check fails. `--write` and `gen --output` runs save pre-write undo snapshots (`mercury undo` restores overwritten files and removes newly created ones; opt out with `--no-undo`), `--require-clean-git` protects uncommitted git work, and opt-in `--auto-commit` stages and commits only the files written by Mercury after verified writes. Truncated or empty model output is never applied. Writes are atomic.
 - **Cost-aware.** Each call reports tokens, latency, tokens/sec and USD cost; `--max-cost` caps spend for an invocation.
 
 ## Install
@@ -69,7 +69,7 @@ mercury edit "src/**/*.rs" -i "replace log::info! with tracing::info!" --write  
 mercury edit big.py --lines 120:180 -i "add type hints"            # rewrite only a line range
 mercury edit src/*.rs --symbol parse_config -i "return Result"     # target a symbol block across files
 mercury edit src/*.rs --regex "struct Config\s*\{[^}]*\}" -i "..." # target a unique regex match
-mercury edit src/*.rs -i "..." --max-tokens 1024 --verify "cargo test -q"  # auto-rollback on failure (--verify-timeout SECS, default 600; --verify-retries N, 0-5 bounded repair loop; --no-edit-guards for intentional large deletions; --require-clean-git refuses dirty git targets; --no-undo skips undo snapshots)
+mercury edit src/*.rs -i "..." --max-tokens 1024 --verify "cargo test -q"  # auto-rollback on failure (--verify-timeout SECS, default 600; --verify-retries N, 0-5 bounded repair loop; --no-edit-guards for intentional large deletions; --require-clean-git refuses dirty git targets; --auto-commit / --no-auto-commit / --commit-message MSG commit only written files after verified writes; --no-undo skips undo snapshots)
 mercury edit handler.go -i "..." -c types.go -c "pkg/models/**/*.go"       # read-only context files, directories, or globs (--context; add --include-ignored to include .gitignore'd/hidden files)
 mercury edit src/*.rs -i "..." --system "Use anyhow::Context for IO errors" # extra per-call system rule (--no-instructions skips config rules)
 cat src/lib.rs | mercury edit - --filename src/lib.rs -i "add error check"  # stdin filter mode: writes edited code to stdout (stats on stderr)
@@ -210,6 +210,7 @@ fallback = ["local", "zenmux", "openrouter"]
 concurrency = 8
 max_cost_usd = 0.50
 require_clean_git = false                 # refuse --write and gen --output if target files have uncommitted/untracked git changes
+auto_commit = false                       # stage and commit only written files after verified writes (--auto-commit / --no-auto-commit)
 undo = true                               # save pre-write undo snapshots under $XDG_STATE_HOME/mercury/undo/ (supports restoring overwrites and removing newly created gen --output files)
 instructions = "Use anyhow::Context for IO errors."  # optional inline project rules
 instructions_file = "CONVENTIONS.md"                 # optional file (`~/` or resolved relative to this config)

@@ -499,6 +499,15 @@ struct ApplyArgs {
     /// Refuse to write if any target file has uncommitted or untracked git changes.
     #[arg(long)]
     require_clean_git: bool,
+    /// Automatically stage and commit written files after verified writes.
+    #[arg(long, conflicts_with = "no_auto_commit")]
+    auto_commit: bool,
+    /// Disable git auto-commit for this run (overrides `auto_commit = true` in config).
+    #[arg(long, conflicts_with = "auto_commit")]
+    no_auto_commit: bool,
+    /// Custom git commit message when auto-committing (implies --auto-commit unless --no-auto-commit is set).
+    #[arg(long, value_name = "MSG")]
+    commit_message: Option<String>,
     /// Skip saving a pre-write undo snapshot for this run.
     #[arg(long)]
     no_undo: bool,
@@ -507,6 +516,25 @@ struct ApplyArgs {
 }
 
 impl ApplyArgs {
+    fn effective_auto_commit(&self, cfg_default: bool) -> bool {
+        if self.no_auto_commit {
+            false
+        } else if self.auto_commit || self.commit_message.is_some() {
+            true
+        } else {
+            cfg_default
+        }
+    }
+
+    fn validate_commit_message(&self) -> Result<()> {
+        if let Some(msg) = self.commit_message.as_deref() {
+            if msg.trim().is_empty() {
+                return Err(UsageError::new("--commit-message must not be empty").into());
+            }
+        }
+        Ok(())
+    }
+
     fn into_verify_options(self) -> VerifyOptions {
         VerifyOptions {
             write: self.write,
@@ -636,6 +664,7 @@ fn build_mcp_options(
     base.temperature = g.temperature;
     base.verify_timeout = verify_timeout;
     base.require_clean_git = cfg.require_clean_git;
+    base.auto_commit = cfg.auto_commit;
     base.undo = cfg.undo;
     base.shutdown = Some(shutdown.clone());
     base
@@ -1132,6 +1161,13 @@ fn print_report_with_json_mode(
             }
         }
         print_verify_status(report.verify.as_ref(), ctx.g.quiet);
+        if let Some(c) = &report.commit {
+            let short: String = c.hash.chars().take(7).collect();
+            ctx.stats(&format!("committed {short} {}", c.message));
+        }
+        if let Some(err) = &report.error {
+            eprintln!("mercury: error: {err}");
+        }
     }
     if report.dry_run {
         if let Some(p) = report.files.iter().find_map(|f| f.dry_run.as_ref()) {
@@ -1174,6 +1210,9 @@ fn print_report_with_json_mode(
             f.error.as_deref(),
         )
     });
+    if report.verify.as_ref().is_none_or(|v| v.passed) && report.error.is_some() {
+        return exit::ERROR;
+    }
     classify_exit(report.verify.as_ref(), report.ok, any_ok, any_truncated)
 }
 
@@ -2267,8 +2306,11 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             } else {
                 Vec::new()
             };
+            apply.validate_commit_message()?;
             let confirm = apply.confirm;
             let require_clean_git = apply.require_clean_git || ctx.cfg.require_clean_git;
+            let auto_commit = apply.effective_auto_commit(ctx.cfg.auto_commit);
+            let commit_message = apply.commit_message.clone();
             let record_undo = !apply.no_undo && ctx.cfg.undo;
             let verify = apply.into_verify_options();
             if (verify.effective_write() || confirm) && !ctx.g.dry_run && require_clean_git {
@@ -2291,6 +2333,9 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 temperature: ctx.g.temperature,
                 skip_safety_guards: no_edit_guards,
                 fail_fast,
+                auto_commit,
+                commit_message,
+                commit_command: Some("batch".to_string()),
                 undo_command: record_undo.then(|| "batch".to_string()),
                 shutdown: Some(ctx.shutdown.clone()),
                 ..Default::default()
@@ -2364,6 +2409,13 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     println!("{r}");
                 }
                 print_verify_status(report.verify.as_ref(), ctx.g.quiet);
+                if let Some(c) = &report.commit {
+                    let short: String = c.hash.chars().take(7).collect();
+                    ctx.stats(&format!("committed {short} {}", c.message));
+                }
+                if let Some(err) = &report.error {
+                    eprintln!("mercury: error: {err}");
+                }
                 write_failed_out(
                     failed_out.as_deref(),
                     ctx.g.dry_run,
@@ -2393,6 +2445,9 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 if !ctx.g.json {
                     eprintln!("mercury: error: {err:#}");
                 }
+                return Ok(exit::ERROR);
+            }
+            if report.verify.as_ref().is_none_or(|v| v.passed) && report.error.is_some() {
                 return Ok(exit::ERROR);
             }
             let any_ok = report
@@ -2993,8 +3048,15 @@ async fn run_file_jobs(
     context: Vec<(String, String)>,
     max_tokens: Option<u32>,
 ) -> Result<u8> {
+    apply.validate_commit_message()?;
     let confirm = apply.confirm;
     let require_clean_git = apply.require_clean_git || ctx.cfg.require_clean_git;
+    let auto_commit = apply.effective_auto_commit(ctx.cfg.auto_commit);
+    let commit_message = apply.commit_message.clone();
+    let commit_detail = jobs.first().and_then(|j| match &j.task {
+        FileTask::Edit { instruction, .. } => Some(instruction.clone()),
+        FileTask::Fill { hint, .. } => hint.clone(),
+    });
     let record_undo = !apply.no_undo && ctx.cfg.undo;
     let verify = apply.into_verify_options();
     let write = verify.effective_write();
@@ -3011,6 +3073,10 @@ async fn run_file_jobs(
         temperature: ctx.g.temperature,
         max_tokens,
         skip_safety_guards: false,
+        auto_commit,
+        commit_message,
+        commit_command: Some(command_kind.to_string()),
+        commit_detail,
         undo_command: record_undo.then(|| command_kind.to_string()),
         shutdown: Some(ctx.shutdown.clone()),
         ..Default::default()
@@ -3047,10 +3113,13 @@ async fn run_file_jobs(
                 .map(|j| j.path.as_path())
                 .zip(report.files.iter_mut())
                 .collect();
-            report.verify =
-                ops::commit_selected_writes(&mut entries, &selected, &commit_opts).await;
+            let post = ops::commit_selected_writes(&mut entries, &selected, &commit_opts).await;
+            report.verify = post.verify;
+            report.commit = post.commit;
+            report.error = post.commit_error;
             report.ok = report.files.iter().all(|f| f.ok)
-                && report.verify.as_ref().is_none_or(|v| v.passed);
+                && report.verify.as_ref().is_none_or(|v| v.passed)
+                && report.error.is_none();
         }
         report
     } else {
@@ -3083,6 +3152,13 @@ async fn run_fill_watch(
     context: Vec<(String, String)>,
     max_tokens: Option<u32>,
 ) -> Result<u8> {
+    apply.validate_commit_message()?;
+    let auto_commit = apply.effective_auto_commit(ctx.cfg.auto_commit);
+    let commit_message = apply.commit_message.clone();
+    let commit_detail = match &task {
+        FileTask::Edit { instruction, .. } => Some(instruction.clone()),
+        FileTask::Fill { hint, .. } => hint.clone(),
+    };
     let record_undo = !apply.no_undo && ctx.cfg.undo;
     let verify = apply.into_verify_options();
     let write = verify.effective_write();
@@ -3092,7 +3168,11 @@ async fn run_fill_watch(
         OutputMode::Diff
     };
     let client = ctx.client()?;
-    let opts = file_run_options(ctx, "fill", record_undo, &verify, context, max_tokens);
+    let mut opts = file_run_options(ctx, "fill", record_undo, &verify, context, max_tokens);
+    opts.auto_commit = auto_commit;
+    opts.commit_message = commit_message;
+    opts.commit_command = Some("fill".to_string());
+    opts.commit_detail = commit_detail;
     let mut stop_rx = ctx.shutdown.clone();
     ctx.stats(&format!(
         "watching {} file(s) every {}ms (Ctrl+C to stop)",
@@ -3340,6 +3420,11 @@ fn run_config_show(ctx: &Ctx) -> Result<u8> {
             "require_clean_git: {}  [{}]",
             report.require_clean_git,
             src("require_clean_git")
+        );
+        println!(
+            "auto_commit:   {}  [{}]",
+            report.auto_commit,
+            src("auto_commit")
         );
         println!("undo:          {}  [{}]", report.undo, src("undo"));
         println!("history:       {}  [{}]", report.history, src("history"));
@@ -4758,6 +4843,9 @@ mod tests {
             verify: None,
             verify_retries: 0,
             require_clean_git: false,
+            auto_commit: false,
+            no_auto_commit: false,
+            commit_message: None,
             no_undo: false,
             timeout: VerifyTimeoutArgs {
                 verify_timeout: ops::DEFAULT_VERIFY_TIMEOUT_SECS,
@@ -6797,6 +6885,9 @@ mod tests {
                 verify: verify.map(str::to_string),
                 verify_retries: 0,
                 require_clean_git: false,
+                auto_commit: false,
+                no_auto_commit: false,
+                commit_message: None,
                 no_undo: false,
                 timeout: VerifyTimeoutArgs {
                     verify_timeout: ops::DEFAULT_VERIFY_TIMEOUT_SECS,
@@ -6824,6 +6915,9 @@ mod tests {
                 verify: verify.map(str::to_string),
                 verify_retries: 0,
                 require_clean_git: false,
+                auto_commit: false,
+                no_auto_commit: false,
+                commit_message: None,
                 no_undo: false,
                 timeout: VerifyTimeoutArgs {
                     verify_timeout: ops::DEFAULT_VERIFY_TIMEOUT_SECS,
