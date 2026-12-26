@@ -902,14 +902,6 @@ fn apply_provider_auth(
     req
 }
 
-/// Redact a single optional secret (an API key) from `text`.
-pub(crate) fn redact_secret(text: String, secret: Option<&str>) -> String {
-    match secret {
-        Some(k) => redact_secrets(text, &[k.to_string()]),
-        None => text,
-    }
-}
-
 pub(crate) fn redact_secrets(mut text: String, secrets: &[String]) -> String {
     for secret in secrets {
         if secret.len() >= 4 && text.contains(secret.as_str()) {
@@ -5467,22 +5459,32 @@ mod tests {
         let err_bad = client.list_models("pbad", &pbad).await.unwrap_err();
         assert!(matches!(err_bad, ProviderError::Malformed { .. }));
 
-        let (url_hdr_secret, _) =
-            start_models_server(200, r#"{"data":"x-custom-secret-hdr-9876"}"#);
-        let mut p_hdr = stub_provider(&url_hdr_secret);
+        let (url_header_leak, _) = start_models_server(
+            200,
+            r#"{"data": "leaked gw-secret-token-9999 and bearer-gw-token-8888"}"#,
+        );
+        let mut p_hdr = stub_provider(&url_header_leak);
         p_hdr
             .headers
-            .insert("X-API-Token".into(), "x-custom-secret-hdr-9876".into());
+            .insert("X-Gateway-Token".into(), "gw-secret-token-9999".into());
+        p_hdr.headers.insert(
+            "X-Proxy-Authorization".into(),
+            "Bearer bearer-gw-token-8888".into(),
+        );
         let err_hdr = client.list_models("phdr", &p_hdr).await.unwrap_err();
+        let hdr_msg = err_hdr.to_string();
         assert!(matches!(err_hdr, ProviderError::Malformed { .. }));
-        let err_hdr_msg = err_hdr.to_string();
         assert!(
-            !err_hdr_msg.contains("x-custom-secret-hdr-9876"),
-            "custom secret header leaked in malformed /models error: {err_hdr_msg}"
+            !hdr_msg.contains("gw-secret-token-9999"),
+            "custom header secret leaked in malformed /models error: {hdr_msg}"
         );
         assert!(
-            err_hdr_msg.contains("[REDACTED]"),
-            "expected [REDACTED] marker in malformed /models error: {err_hdr_msg}"
+            !hdr_msg.contains("bearer-gw-token-8888"),
+            "bearer header secret leaked in malformed /models error: {hdr_msg}"
+        );
+        assert!(
+            hdr_msg.contains("[REDACTED]"),
+            "expected [REDACTED] marker in malformed /models error: {hdr_msg}"
         );
         let info = crate::ErrorInfo::from_provider(&err_hdr);
         assert_eq!(info.error_code, "malformed_response");
