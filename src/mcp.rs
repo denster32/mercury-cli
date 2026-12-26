@@ -384,7 +384,8 @@ fn tool_list() -> Value {
             "latency_ms": {"type": "integer"},
             "tokens_per_sec": {"type": "number"},
             "usage": usage_schema,
-            "fell_back_from": {"type": "array", "items": {"type": "string"}}
+            "fell_back_from": {"type": "array", "items": {"type": "string"}},
+            "cached": {"type": "boolean"}
         },
         "required": ["provider", "model", "diffusion", "latency_ms", "usage"]
     });
@@ -495,20 +496,28 @@ fn tool_list() -> Value {
         ]);
     }
 
+    struct WriteSafetyDescs<'a> {
+        verify: &'a str,
+        require_clean_git: &'a str,
+        auto_commit: &'a str,
+        commit_message: &'a str,
+        no_undo: &'a str,
+        dry_run: &'a str,
+    }
+
     fn insert_write_safety_properties(
         props: &mut serde_json::Map<String, Value>,
-        verify_desc: &str,
-        require_clean_git_desc: &str,
-        no_undo_desc: &str,
-        dry_run_desc: &str,
+        desc: WriteSafetyDescs<'_>,
     ) {
         props.extend([
             ("write".into(), json!({"type": "boolean", "default": false})),
-            ("verify".into(), json!({"type": "string", "description": verify_desc})),
+            ("verify".into(), json!({"type": "string", "description": desc.verify})),
             ("verify_timeout".into(), json!({"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."})),
-            ("require_clean_git".into(), json!({"type": "boolean", "default": false, "description": require_clean_git_desc})),
-            ("no_undo".into(), json!({"type": "boolean", "default": false, "description": no_undo_desc})),
-            ("dry_run".into(), json!({"type": "boolean", "default": false, "description": dry_run_desc})),
+            ("require_clean_git".into(), json!({"type": "boolean", "default": false, "description": desc.require_clean_git})),
+            ("auto_commit".into(), json!({"type": "boolean", "description": desc.auto_commit})),
+            ("commit_message".into(), json!({"type": "string", "minLength": 1, "description": desc.commit_message})),
+            ("no_undo".into(), json!({"type": "boolean", "default": false, "description": desc.no_undo})),
+            ("dry_run".into(), json!({"type": "boolean", "default": false, "description": desc.dry_run})),
         ]);
     }
 
@@ -540,6 +549,14 @@ fn tool_list() -> Value {
         },
         "required": ["path", "ok", "changed", "written"]
     }));
+    let commit_schema = json!({
+        "type": "object",
+        "properties": {
+            "hash": {"type": "string"},
+            "message": {"type": "string"}
+        },
+        "required": ["hash", "message"]
+    });
     let run_report_schema = json!({
         "type": "object",
         "properties": {
@@ -547,6 +564,8 @@ fn tool_list() -> Value {
             "dry_run": {"type": "boolean"},
             "files": {"type": "array", "items": file_report_schema},
             "verify": verify_schema,
+            "commit": commit_schema,
+            "error": {"type": "string"},
             "usage": usage_schema,
             "wall_ms": {"type": "integer"}
         },
@@ -595,7 +614,9 @@ fn tool_list() -> Value {
                 "type": "array",
                 "items": batch_item_schema
             },
-            "verify": verify_schema
+            "verify": verify_schema,
+            "commit": commit_schema,
+            "error": {"type": "string"}
         },
         "required": ["ok", "results"]
     });
@@ -719,6 +740,8 @@ fn tool_list() -> Value {
     const FILE_VERIFY_DESC: &str =
         "Shell command run after writing; non-zero exit reverts every file. Implies write=true.";
     const FILE_CLEAN_GIT_DESC: &str = "Refuse to write if any target file has uncommitted or untracked git changes (CLI: --require-clean-git).";
+    const FILE_AUTO_COMMIT_DESC: &str = "Stage and commit only the written files after verified writes (defaults to `.mercury.toml` `auto_commit`, false; CLI: --auto-commit / --no-auto-commit).";
+    const FILE_COMMIT_MESSAGE_DESC: &str = "Custom git commit message when auto-committing (implies auto_commit=true unless auto_commit=false; CLI: --commit-message).";
     const FILE_NO_UNDO_DESC: &str =
         "Skip saving a pre-write undo snapshot for this call (CLI: --no-undo).";
 
@@ -744,10 +767,14 @@ fn tool_list() -> Value {
             );
             insert_write_safety_properties(
                 props,
-                FILE_VERIFY_DESC,
-                FILE_CLEAN_GIT_DESC,
-                FILE_NO_UNDO_DESC,
-                "Preview resolved targets, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running verify.",
+                WriteSafetyDescs {
+                    verify: FILE_VERIFY_DESC,
+                    require_clean_git: FILE_CLEAN_GIT_DESC,
+                    auto_commit: FILE_AUTO_COMMIT_DESC,
+                    commit_message: FILE_COMMIT_MESSAGE_DESC,
+                    no_undo: FILE_NO_UNDO_DESC,
+                    dry_run: "Preview resolved targets, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running verify.",
+                },
             );
         },
     );
@@ -771,10 +798,14 @@ fn tool_list() -> Value {
             );
             insert_write_safety_properties(
                 props,
-                FILE_VERIFY_DESC,
-                FILE_CLEAN_GIT_DESC,
-                FILE_NO_UNDO_DESC,
-                "Preview resolved marker lines, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running verify.",
+                WriteSafetyDescs {
+                    verify: FILE_VERIFY_DESC,
+                    require_clean_git: FILE_CLEAN_GIT_DESC,
+                    auto_commit: FILE_AUTO_COMMIT_DESC,
+                    commit_message: FILE_COMMIT_MESSAGE_DESC,
+                    no_undo: FILE_NO_UNDO_DESC,
+                    dry_run: "Preview resolved marker lines, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running verify.",
+                },
             );
         },
     );
@@ -819,10 +850,14 @@ fn tool_list() -> Value {
             );
             insert_write_safety_properties(
                 props,
-                "Shell command run after writing; non-zero exit reverts every written file. Implies write=true.",
-                "Refuse to write if any target file in this batch has uncommitted or untracked git changes (CLI: --require-clean-git).",
-                "Skip saving a pre-write undo snapshot for this batch (CLI: --no-undo).",
-                "Preview resolved targets, assembled prompts, and estimated worst-case USD cost for all jobs without calling a model, writing files, or running verify.",
+                WriteSafetyDescs {
+                    verify: "Shell command run after writing; non-zero exit reverts every written file. Implies write=true.",
+                    require_clean_git: "Refuse to write if any target file in this batch has uncommitted or untracked git changes (CLI: --require-clean-git).",
+                    auto_commit: "Stage and commit only the written files in this batch after verified writes (defaults to `.mercury.toml` `auto_commit`, false; CLI: --auto-commit / --no-auto-commit).",
+                    commit_message: "Custom git commit message when auto-committing this batch (implies auto_commit=true unless auto_commit=false; CLI: --commit-message).",
+                    no_undo: "Skip saving a pre-write undo snapshot for this batch (CLI: --no-undo).",
+                    dry_run: "Preview resolved targets, assembled prompts, and estimated worst-case USD cost for all jobs without calling a model, writing files, or running verify.",
+                },
             );
         },
     );
@@ -916,6 +951,10 @@ struct EditArgs {
     #[serde(default)]
     require_clean_git: bool,
     #[serde(default)]
+    auto_commit: Option<bool>,
+    #[serde(default)]
+    commit_message: Option<String>,
+    #[serde(default)]
     no_undo: bool,
     #[serde(default)]
     dry_run: bool,
@@ -944,6 +983,10 @@ struct FillArgs {
     verify: VerifyOptions,
     #[serde(default)]
     require_clean_git: bool,
+    #[serde(default)]
+    auto_commit: Option<bool>,
+    #[serde(default)]
+    commit_message: Option<String>,
     #[serde(default)]
     no_undo: bool,
     #[serde(default)]
@@ -987,6 +1030,10 @@ struct BatchArgs {
     #[serde(default)]
     require_clean_git: bool,
     #[serde(default)]
+    auto_commit: Option<bool>,
+    #[serde(default)]
+    commit_message: Option<String>,
+    #[serde(default)]
     no_undo: bool,
     #[serde(default)]
     dry_run: bool,
@@ -1027,6 +1074,8 @@ impl ToolArgs for EditArgs {
         "no_instructions",
         "skip_safety_guards",
         "require_clean_git",
+        "auto_commit",
+        "commit_message",
         "no_undo",
         "dry_run",
     ];
@@ -1047,6 +1096,8 @@ impl ToolArgs for FillArgs {
         "system",
         "no_instructions",
         "require_clean_git",
+        "auto_commit",
+        "commit_message",
         "no_undo",
     ];
     const ALIAS_PAIRS: &'static [(&'static str, &'static str)] = &[("context_files", "context")];
@@ -1078,6 +1129,8 @@ impl ToolArgs for BatchArgs {
         "skip_safety_guards",
         "fail_fast",
         "require_clean_git",
+        "auto_commit",
+        "commit_message",
         "no_undo",
         "dry_run",
     ];
@@ -1347,6 +1400,8 @@ struct WriteSafetyArgs<'a> {
     overrides: &'a ExecOverrides,
     verify: &'a VerifyOptions,
     require_clean_git: bool,
+    auto_commit: Option<bool>,
+    commit_message: Option<String>,
     no_undo: bool,
     dry_run: bool,
 }
@@ -1359,6 +1414,8 @@ struct WriteSafetySetup<'a> {
     dry_run: bool,
     write: bool,
     require_clean_git: bool,
+    auto_commit: bool,
+    commit_message: Option<String>,
     record_undo: bool,
 }
 
@@ -1378,6 +1435,9 @@ impl<'a> WriteSafetySetup<'a> {
         let client = client
             .with_optional_profile(args.overrides.profile.as_deref())
             .map_err(classify_mcp_error)?;
+        let auto_commit = args
+            .auto_commit
+            .unwrap_or_else(|| args.commit_message.is_some() || base.auto_commit);
         Ok(Self {
             client,
             base,
@@ -1386,6 +1446,8 @@ impl<'a> WriteSafetySetup<'a> {
             dry_run: base.dry_run || args.dry_run,
             write: args.verify.effective_write(),
             require_clean_git: args.require_clean_git || base.require_clean_git,
+            auto_commit,
+            commit_message: args.commit_message,
             record_undo: !args.no_undo && base.undo,
         })
     }
@@ -1398,12 +1460,15 @@ impl<'a> WriteSafetySetup<'a> {
         self,
         locks: &WorkspaceLocks,
         target_paths: &[PathBuf],
-        undo_command: &str,
+        command_kind: &str,
     ) -> std::result::Result<PreparedWriteRun, McpError> {
         let will_write = self.will_write();
         let (guard, normalized_paths) = if will_write {
             locks
-                .acquire(self.verify.verify.is_some(), target_paths)
+                .acquire(
+                    self.verify.verify.is_some() || self.auto_commit,
+                    target_paths,
+                )
                 .await
         } else {
             (None, None)
@@ -1415,7 +1480,10 @@ impl<'a> WriteSafetySetup<'a> {
         }
         let mut opts = self.base.with_overrides(self.overrides, Some(self.verify));
         opts.dry_run = self.dry_run;
-        opts.undo_command = (will_write && self.record_undo).then(|| undo_command.to_string());
+        opts.auto_commit = will_write && self.auto_commit;
+        opts.commit_message = self.commit_message;
+        opts.commit_command = Some(command_kind.to_string());
+        opts.undo_command = (will_write && self.record_undo).then(|| command_kind.to_string());
         Ok(PreparedWriteRun {
             client: self.client,
             opts,
@@ -1431,8 +1499,21 @@ struct FileToolExec<'a> {
     overrides: &'a ExecOverrides,
     verify: &'a VerifyOptions,
     require_clean_git: bool,
+    auto_commit: Option<bool>,
+    commit_message: Option<String>,
     no_undo: bool,
     dry_run: bool,
+}
+
+fn validate_commit_message(msg: Option<&str>) -> std::result::Result<(), McpError> {
+    if let Some(m) = msg {
+        if m.trim().is_empty() {
+            return Err(McpError::InvalidParams(anyhow::anyhow!(
+                "`commit_message` must not be empty"
+            )));
+        }
+    }
+    Ok(())
 }
 
 async fn run_file_tool(
@@ -1444,6 +1525,7 @@ async fn run_file_tool(
     exec: FileToolExec<'_>,
     task: FileTask,
 ) -> std::result::Result<(Value, bool), McpError> {
+    validate_commit_message(exec.commit_message.as_deref())?;
     let setup = WriteSafetySetup::resolve(
         client,
         base,
@@ -1451,6 +1533,8 @@ async fn run_file_tool(
             overrides: exec.overrides,
             verify: exec.verify,
             require_clean_git: exec.require_clean_git,
+            auto_commit: exec.auto_commit,
+            commit_message: exec.commit_message,
             no_undo: exec.no_undo,
             dry_run: exec.dry_run,
         },
@@ -1459,16 +1543,18 @@ async fn run_file_tool(
         exec.context_files,
         ops::ContextOptions {
             include_ignored: exec.include_ignored,
+            allow_urls: false,
         },
     )
     .await
     .map_err(classify_mcp_error)?;
-    let command_kind = match &task {
-        FileTask::Edit { .. } => "edit",
-        FileTask::Fill { .. } => "fill",
+    let (command_kind, commit_detail) = match &task {
+        FileTask::Edit { instruction, .. } => ("edit", Some(instruction.clone())),
+        FileTask::Fill { hint, .. } => ("fill", hint.clone()),
     };
     let mut prepared = setup.prepare(locks, &files, command_kind).await?;
     prepared.opts.context = context;
+    prepared.opts.commit_detail = commit_detail;
     let jobs: Vec<FileJob> = files
         .into_iter()
         .map(|path| FileJob {
@@ -1536,6 +1622,8 @@ async fn call_tool(
                 overrides: &parsed.overrides,
                 verify: &parsed.verify,
                 require_clean_git: parsed.require_clean_git,
+                auto_commit: parsed.auto_commit,
+                commit_message: parsed.commit_message,
                 no_undo: parsed.no_undo,
                 dry_run: parsed.dry_run,
             };
@@ -1606,6 +1694,8 @@ async fn call_tool(
                 overrides: &parsed.overrides,
                 verify: &parsed.verify,
                 require_clean_git: parsed.require_clean_git,
+                auto_commit: parsed.auto_commit,
+                commit_message: parsed.commit_message,
                 no_undo: parsed.no_undo,
                 dry_run: parsed.dry_run,
             };
@@ -1663,6 +1753,7 @@ async fn call_tool(
                     &parsed.context_files,
                     ops::ContextOptions {
                         include_ignored: parsed.include_ignored,
+                        allow_urls: false,
                     },
                 )
                 .await
@@ -1710,6 +1801,7 @@ async fn call_tool(
                     "`jobs` must list at least one job"
                 )));
             }
+            validate_commit_message(parsed.commit_message.as_deref())?;
             let resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
             let base = &resolved.base;
             let setup = WriteSafetySetup::resolve(
@@ -1719,6 +1811,8 @@ async fn call_tool(
                     overrides: &parsed.overrides,
                     verify: &parsed.verify,
                     require_clean_git: parsed.require_clean_git,
+                    auto_commit: parsed.auto_commit,
+                    commit_message: parsed.commit_message,
                     no_undo: parsed.no_undo,
                     dry_run: parsed.dry_run,
                 },
@@ -2869,6 +2963,8 @@ mod tests {
                 verify: verify.clone(),
                 skip_safety_guards: true,
                 require_clean_git: true,
+                auto_commit: Some(true),
+                commit_message: Some("custom commit".into()),
                 no_undo: true,
                 dry_run: true,
             },
@@ -2889,6 +2985,8 @@ mod tests {
                 overrides: overrides.clone(),
                 verify: verify.clone(),
                 require_clean_git: true,
+                auto_commit: Some(true),
+                commit_message: Some("custom fill".into()),
                 no_undo: true,
                 dry_run: true,
             },
@@ -2937,6 +3035,8 @@ mod tests {
                 skip_safety_guards: true,
                 fail_fast: true,
                 require_clean_git: true,
+                auto_commit: Some(true),
+                commit_message: Some("custom batch".into()),
                 no_undo: true,
                 dry_run: true,
             },

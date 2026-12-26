@@ -273,6 +273,7 @@ mod tests {
             tokens_per_sec: None,
             usage: Default::default(),
             fell_back_from: vec![],
+            cached: false,
         };
         let cut = anyhow::Error::from(tasks::TaskError::truncated("cut off", meta.clone()));
         assert_eq!(ErrorInfo::from_anyhow(&cut).error_code, "output_truncated");
