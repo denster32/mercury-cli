@@ -19,8 +19,8 @@ use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 
 use crate::ops::{
-    self, DryRunPreview, ExecOverrides, FileJob, FileReport, FileTask, ProgressEvent, RunOptions,
-    VerifyReport,
+    self, CancelSignal, DryRunPreview, ExecOverrides, FileJob, FileReport, FileTask, ProgressEvent,
+    RunOptions, VerifyReport,
 };
 use crate::provider::Client;
 use crate::tasks::{self, CompiledSchema, GenRequest, SchemaInput};
@@ -723,6 +723,7 @@ where
             None,
             Some(&selected),
             Some(&mut confirm),
+            None,
             |path, content| Box::pin(ops::write_atomic(path, content)),
         )
         .await
@@ -844,6 +845,8 @@ async fn run_with_report_and_normalized_with_progress<P>(
 where
     P: FnMut(ProgressEvent),
 {
+    let has_verify = opts.write && !opts.dry_run && opts.verify.is_some();
+    let mcp_total = jobs.len() as u64 + u64::from(has_verify);
     let concurrency = if opts.dry_run { 1 } else { opts.concurrency };
     let sem = permits.unwrap_or_else(|| Arc::new(Semaphore::new(concurrency.max(1))));
     let mut outcomes = execute_outcomes(
@@ -892,6 +895,7 @@ where
             None,
             None,
             None::<ops::ConfirmRepairFn>,
+            Some(mcp_total),
             |path, content| Box::pin(ops::write_atomic(path, content)),
         )
         .await
@@ -918,6 +922,7 @@ async fn execute_outcomes<P>(
 where
     P: FnMut(ProgressEvent),
 {
+    let cancel = opts.cancel.as_ref();
     let needs_repair_context =
         opts.write && !opts.dry_run && opts.verify.is_some() && opts.verify_retries > 0;
     // Two jobs writing the same file would race; refuse the later duplicates.
@@ -946,6 +951,8 @@ where
             Job::Gen { .. } => None,
         })
         .collect();
+    let has_verify = opts.write && !opts.dry_run && opts.verify.is_some();
+    let mcp_total = jobs.len() as u64 + u64::from(has_verify);
     let context_cache = load_context_cache(&jobs, &dups, |path, ctx_opts| async move {
         ops::read_context_with_options(&[path], ctx_opts).await
     })
@@ -959,7 +966,38 @@ where
     let total = labels.len();
     let mut completed = 0usize;
     let mut failed_count = 0usize;
-    let outcomes: Vec<JobOutcome> = ops::run_unordered_in_order_with_stop_and_progress(
+    let on_complete = (on_progress.is_some() || opts.progress.is_some()).then_some(
+        move |idx: usize, outcome: &JobOutcome| {
+            completed += 1;
+            if !outcome.is_ok() {
+                failed_count += 1;
+            }
+            let label = labels.get(idx).cloned().unwrap_or_default();
+            if let Some(cb) = on_progress.as_mut() {
+                cb(ProgressEvent {
+                    completed,
+                    total,
+                    failed: failed_count,
+                    label: label.clone(),
+                });
+            }
+            if let Some(sink) = &opts.progress {
+                if !cancel.is_some_and(CancelSignal::is_cancelled) {
+                    let status = if outcome.is_ok() {
+                        "completed"
+                    } else {
+                        "failed"
+                    };
+                    sink.emit(
+                        completed as u64,
+                        Some(mcp_total),
+                        format!("{status} job {label}"),
+                    );
+                }
+            }
+        },
+    );
+    let outcomes_fut = ops::run_unordered_in_order_with_stop_and_progress(
         jobs.into_iter().zip(dups),
         concurrency,
         &stop,
@@ -1197,23 +1235,13 @@ where
                 &crate::ErrorInfo::cancelled(),
             ))
         },
-        on_progress.as_mut().map(|cb| {
-            move |idx: usize, outcome: &JobOutcome| {
-                completed += 1;
-                if !outcome.is_ok() {
-                    failed_count += 1;
-                }
-                cb(ProgressEvent {
-                    completed,
-                    total,
-                    failed: failed_count,
-                    label: labels.get(idx).cloned().unwrap_or_default(),
-                });
-            }
-        }),
-    )
-    .await;
-    outcomes
+        on_complete,
+    );
+    tokio::select! {
+        biased;
+        _ = ops::wait_cancelled(cancel) => Vec::new(),
+        outcomes = outcomes_fut => outcomes,
+    }
 }
 
 fn job_error_json(id: &Value, msg: impl Into<String>, info: &crate::ErrorInfo) -> Value {

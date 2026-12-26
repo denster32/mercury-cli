@@ -195,6 +195,72 @@ pub struct FileJob {
     pub task: FileTask,
 }
 
+/// Cooperative cancellation trigger paired with a [`CancelSignal`].
+#[derive(Debug)]
+pub struct CancelHandle {
+    tx: watch::Sender<bool>,
+}
+
+impl CancelHandle {
+    pub fn cancel(&self) {
+        let _ = self.tx.send(true);
+    }
+}
+
+/// Lightweight cloneable signal checked by long-running operations.
+#[derive(Debug, Clone)]
+pub struct CancelSignal {
+    rx: watch::Receiver<bool>,
+}
+
+impl CancelSignal {
+    pub fn is_cancelled(&self) -> bool {
+        *self.rx.borrow()
+    }
+
+    pub async fn cancelled(&self) {
+        let mut rx = self.rx.clone();
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.wait_for(|&v| v).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+pub fn cancel_pair() -> (CancelHandle, CancelSignal) {
+    let (tx, rx) = watch::channel(false);
+    (CancelHandle { tx }, CancelSignal { rx })
+}
+
+pub(crate) async fn wait_cancelled(cancel: Option<&CancelSignal>) {
+    match cancel {
+        Some(signal) => signal.cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Callback sink for monotonic operation progress updates.
+#[derive(Clone)]
+pub struct ProgressSink(Arc<dyn Fn(u64, Option<u64>, String) + Send + Sync>);
+
+impl ProgressSink {
+    pub fn new(f: impl Fn(u64, Option<u64>, String) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    pub fn emit(&self, progress: u64, total: Option<u64>, message: impl Into<String>) {
+        (self.0)(progress, total, message.into());
+    }
+}
+
+impl std::fmt::Debug for ProgressSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProgressSink(..)")
+    }
+}
+
 /// Default timeout in seconds for `--verify` / MCP `verify` commands.
 pub const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 600;
 /// Hard upper bound for CLI `--verify-retries`.
@@ -298,6 +364,8 @@ pub struct RunOptions {
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub skip_safety_guards: bool,
+    pub progress: Option<ProgressSink>,
+    pub cancel: Option<CancelSignal>,
     pub fail_fast: bool,
     pub require_clean_git: bool,
     pub auto_commit: bool,
@@ -1247,15 +1315,45 @@ async fn read_tail_lines<R: AsyncRead + Unpin>(
 }
 
 pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
-    run_verify_with_shutdown(command, timeout, None).await
+    run_verify_with_signals(command, timeout, None, None).await
+}
+
+pub async fn run_verify_with_cancel(
+    command: &str,
+    timeout: Duration,
+    cancel: Option<&CancelSignal>,
+) -> VerifyReport {
+    run_verify_with_signals(command, timeout, cancel, None).await
 }
 
 pub async fn run_verify_with_shutdown(
     command: &str,
     timeout: Duration,
+    shutdown: Option<ShutdownRx>,
+) -> VerifyReport {
+    run_verify_with_signals(command, timeout, None, shutdown).await
+}
+
+async fn run_verify_with_signals(
+    command: &str,
+    timeout: Duration,
+    cancel: Option<&CancelSignal>,
     mut shutdown: Option<ShutdownRx>,
 ) -> VerifyReport {
     let started = Instant::now();
+    if cancel.is_some_and(CancelSignal::is_cancelled) {
+        return VerifyReport {
+            command: command.into(),
+            passed: false,
+            exit_code: None,
+            duration_ms: 0,
+            output_tail: "cancelled".into(),
+            revert_errors: Vec::new(),
+            retries_used: None,
+            stop_reason: None,
+            repair_errors: Vec::new(),
+        };
+    }
     if let Some(sig) = shutdown_signal(shutdown.as_ref()) {
         return VerifyReport {
             command: command.into(),
@@ -1333,13 +1431,15 @@ pub async fn run_verify_with_shutdown(
     });
 
     enum WaitOutcome {
-        TimedOut,
+        Cancelled,
         Shutdown(u8),
+        TimedOut,
         Finished(std::io::Result<std::process::ExitStatus>),
     }
 
     let outcome = tokio::select! {
         biased;
+        _ = wait_cancelled(cancel) => WaitOutcome::Cancelled,
         sig = wait_for_shutdown(&mut shutdown) => WaitOutcome::Shutdown(sig),
         res = tokio::time::timeout(timeout, child.wait()) => match res {
             Ok(status) => WaitOutcome::Finished(status),
@@ -1348,6 +1448,22 @@ pub async fn run_verify_with_shutdown(
     };
 
     match outcome {
+        WaitOutcome::Cancelled => {
+            terminate_process_group(&mut child).await;
+            stdout_task.abort();
+            stderr_task.abort();
+            VerifyReport {
+                command: command.into(),
+                passed: false,
+                exit_code: None,
+                duration_ms: started.elapsed().as_millis() as u64,
+                output_tail: "cancelled".into(),
+                revert_errors: Vec::new(),
+                retries_used: None,
+                stop_reason: None,
+                repair_errors: Vec::new(),
+            }
+        }
         WaitOutcome::TimedOut => {
             terminate_process_group(&mut child).await;
             let drain_deadline = tokio::time::Instant::now() + VERIFY_DRAIN_GRACE;
@@ -1585,9 +1701,9 @@ struct VerifyRollbackOutcome {
 }
 
 /// Run post-write verification when `opts.write` and `opts.verify` are enabled
-/// and at least one file was written. On verification failure, restore every
-/// written file atomically (bounded by `opts.concurrency`), record any failed
-/// restores on `report.revert_errors`, and return the outcome.
+/// and at least one file was written. On verification failure or cancellation,
+/// restore every written file atomically (bounded by `opts.concurrency`), record
+/// any failed restores on `report.revert_errors`, and return the outcome.
 async fn verify_and_rollback(
     opts: &RunOptions,
     written: &[(&Path, &str)],
@@ -1596,11 +1712,13 @@ async fn verify_and_rollback(
         return None;
     }
     let cmd = opts.verify.as_deref()?;
+    let cancel = opts.cancel.as_ref();
     let mut report =
-        run_verify_with_shutdown(cmd, opts.verify_timeout, opts.shutdown.clone()).await;
+        run_verify_with_signals(cmd, opts.verify_timeout, cancel, opts.shutdown.clone()).await;
+    let cancelled = cancel.is_some_and(CancelSignal::is_cancelled);
     let mut reverted = HashSet::new();
     let mut failed = HashMap::new();
-    if !report.passed {
+    if !report.passed || cancelled {
         let results = write_atomic_many(written, opts.concurrency).await;
         for ((path, _), res) in written.iter().zip(results) {
             match res {
@@ -1630,7 +1748,7 @@ async fn commit_staged_writes(
     entries: &mut [(&Path, &mut FileReport)],
     opts: &RunOptions,
 ) -> PostWriteOutcome {
-    commit_staged_writes_with(entries, opts, None, |path, content| {
+    commit_staged_writes_inner(entries, opts, None, None, |path, content| {
         Box::pin(write_atomic(path, content))
     })
     .await
@@ -1646,9 +1764,13 @@ pub async fn commit_selected_writes(
 ) -> PostWriteOutcome {
     let mut commit_opts = opts.clone();
     commit_opts.write = true;
-    commit_staged_writes_with(entries, &commit_opts, Some(selected), |path, content| {
-        Box::pin(write_atomic(path, content))
-    })
+    commit_staged_writes_inner(
+        entries,
+        &commit_opts,
+        Some(selected),
+        None,
+        |path, content| Box::pin(write_atomic(path, content)),
+    )
     .await
 }
 
@@ -1891,6 +2013,7 @@ where
         Some(total_usage),
         Some(selected),
         Some(confirm_repair),
+        None,
         |path, content| Box::pin(write_atomic(path, content)),
     )
     .await
@@ -1899,6 +2022,7 @@ where
 /// Write staged file changes atomically, run post-write verification, and when
 /// `opts.verify_retries > 0`, perform bounded model repair attempts before
 /// final rollback or undo snapshot saving.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn commit_and_verify_with_retries<F, C>(
     targets: &mut [RepairTarget<'_>],
     opts: &RunOptions,
@@ -1906,13 +2030,16 @@ pub(crate) async fn commit_and_verify_with_retries<F, C>(
     mut total_usage: Option<&mut Usage>,
     selected: Option<&[bool]>,
     mut confirm_repair: Option<C>,
+    verify_progress_total: Option<u64>,
     mut writer: F,
 ) -> PostWriteOutcome
 where
     F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
     C: for<'r> FnMut(&'r [(&'r Path, &'r FileReport)]) -> BoxFuture<'r, Vec<bool>>,
 {
-    if !opts.write || opts.dry_run {
+    let cancel = opts.cancel.as_ref();
+    let is_cancelled = || cancel.is_some_and(CancelSignal::is_cancelled);
+    if !opts.write || opts.dry_run || is_cancelled() {
         return PostWriteOutcome::default();
     }
 
@@ -1921,7 +2048,14 @@ where
             .iter_mut()
             .map(|t| (t.path, &mut *t.report))
             .collect();
-        return commit_staged_writes_with(&mut entries, opts, selected, writer).await;
+        return commit_staged_writes_inner(
+            &mut entries,
+            opts,
+            selected,
+            verify_progress_total,
+            writer,
+        )
+        .await;
     }
 
     let Some(cmd) = opts.verify.as_deref() else {
@@ -1988,14 +2122,42 @@ where
         return PostWriteOutcome::default();
     }
 
+    if is_cancelled() {
+        let rollback_items: Vec<(&Path, &str)> = touched
+            .iter()
+            .filter_map(|&idx| {
+                let orig = targets[idx].report.original()?;
+                Some((targets[idx].path, orig))
+            })
+            .collect();
+        let results = write_atomic_many(&rollback_items, opts.concurrency).await;
+        for (&idx, res) in touched.iter().zip(results) {
+            if res.is_ok() {
+                targets[idx].report.written = false;
+                targets[idx].report.reverted = true;
+            }
+        }
+        return PostWriteOutcome::default();
+    }
+
+    if let (Some(sink), Some(total)) = (&opts.progress, verify_progress_total) {
+        if !is_cancelled() {
+            sink.emit(total, Some(total), format!("running verify: {cmd}"));
+        }
+    }
+
     let mut verify_report =
-        run_verify_with_shutdown(cmd, opts.verify_timeout, opts.shutdown.clone()).await;
+        run_verify_with_signals(cmd, opts.verify_timeout, cancel, opts.shutdown.clone()).await;
     let mut retries_used: u32 = 0;
     let mut stop_reason: Option<String> = None;
     let mut repair_errors: Vec<RepairError> = Vec::new();
 
     for _attempt in 1..=opts.verify_retries {
         if verify_report.passed {
+            break;
+        }
+        if is_cancelled() {
+            stop_reason = Some("cancelled".to_string());
             break;
         }
         if let Some(sig) = shutdown_signal(opts.shutdown.as_ref()) {
@@ -2023,72 +2185,78 @@ where
         }
 
         retries_used += 1;
-        let repair_results: Vec<Result<tasks::EditOutcome>> =
-            run_unordered_in_order(0..touched.len(), opts.concurrency, |pos| {
-                let idx = touched[pos];
-                let target = &targets[idx];
-                let instruction = build_repair_instruction(target.task, &verify_report);
-                let candidate = target.report.new_content.as_deref().unwrap_or_default();
-                let (scope, system, no_instructions, task_skip_guards) = match target.task {
-                    FileTask::Edit {
+        let repair_fut = run_unordered_in_order(0..touched.len(), opts.concurrency, |pos| {
+            let idx = touched[pos];
+            let target = &targets[idx];
+            let instruction = build_repair_instruction(target.task, &verify_report);
+            let candidate = target.report.new_content.as_deref().unwrap_or_default();
+            let (scope, system, no_instructions, task_skip_guards) = match target.task {
+                FileTask::Edit {
+                    lines,
+                    regex,
+                    symbol,
+                    system,
+                    no_instructions,
+                    skip_safety_guards,
+                    ..
+                } => (
+                    Some((lines.as_deref(), regex.as_deref(), symbol.as_deref())),
+                    system.as_deref(),
+                    *no_instructions,
+                    *skip_safety_guards,
+                ),
+                FileTask::Fill {
+                    system,
+                    no_instructions,
+                    ..
+                } => (None, system.as_deref(), *no_instructions, false),
+            };
+            let instructions = (!no_instructions)
+                .then_some(target.opts.instructions.as_deref())
+                .flatten();
+            let sem = Arc::clone(permits);
+            let shutdown = opts.shutdown.clone();
+            async move {
+                if let Some(sig) = shutdown_signal(shutdown.as_ref()) {
+                    anyhow::bail!("interrupted by {}", signal_label(sig));
+                }
+                let range = match scope {
+                    Some((lines, regex, symbol)) => tasks::resolve_edit_range_for_path(
+                        Some(target.path),
+                        candidate,
                         lines,
                         regex,
                         symbol,
-                        system,
-                        no_instructions,
-                        skip_safety_guards,
-                        ..
-                    } => (
-                        Some((lines.as_deref(), regex.as_deref(), symbol.as_deref())),
-                        system.as_deref(),
-                        *no_instructions,
-                        *skip_safety_guards,
-                    ),
-                    FileTask::Fill {
-                        system,
-                        no_instructions,
-                        ..
-                    } => (None, system.as_deref(), *no_instructions, false),
+                    )?,
+                    None => None,
                 };
-                let instructions = (!no_instructions)
-                    .then_some(target.opts.instructions.as_deref())
-                    .flatten();
-                let sem = Arc::clone(permits);
-                let shutdown = opts.shutdown.clone();
-                async move {
-                    if let Some(sig) = shutdown_signal(shutdown.as_ref()) {
-                        anyhow::bail!("interrupted by {}", signal_label(sig));
-                    }
-                    let range = match scope {
-                        Some((lines, regex, symbol)) => tasks::resolve_edit_range_for_path(
-                            Some(target.path),
-                            candidate,
-                            lines,
-                            regex,
-                            symbol,
-                        )?,
-                        None => None,
-                    };
-                    let req = EditRequest {
-                        path: target.path,
-                        original: candidate,
-                        instruction: &instruction,
-                        range,
-                        context: &[],
-                        instructions,
-                        system,
-                        temperature: target.temperature,
-                        max_tokens: target.max_tokens,
-                        skip_safety_guards: task_skip_guards || target.opts.skip_safety_guards,
-                    };
-                    let _permit = sem.acquire().await.expect("semaphore open");
-                    if let Some(sig) = shutdown_signal(shutdown.as_ref()) {
-                        anyhow::bail!("interrupted by {}", signal_label(sig));
-                    }
-                    tasks::edit_with_context(target.client, &req, &target.context).await
+                let req = EditRequest {
+                    path: target.path,
+                    original: candidate,
+                    instruction: &instruction,
+                    range,
+                    context: &[],
+                    instructions,
+                    system,
+                    temperature: target.temperature,
+                    max_tokens: target.max_tokens,
+                    skip_safety_guards: task_skip_guards || target.opts.skip_safety_guards,
+                };
+                let _permit = sem.acquire().await.expect("semaphore open");
+                if let Some(sig) = shutdown_signal(shutdown.as_ref()) {
+                    anyhow::bail!("interrupted by {}", signal_label(sig));
                 }
-            })
-            .await;
+                tasks::edit_with_context(target.client, &req, &target.context).await
+            }
+        });
+        let repair_results: Vec<Result<tasks::EditOutcome>> = tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel) => {
+                stop_reason = Some("cancelled".to_string());
+                break;
+            }
+            res = repair_fut => res,
+        };
 
         let mut repaired: Vec<(usize, String)> = Vec::with_capacity(touched.len());
         let mut any_repair_failed = false;
@@ -2125,6 +2293,10 @@ where
             }
         }
 
+        if is_cancelled() {
+            stop_reason = Some("cancelled".to_string());
+            break;
+        }
         if any_repair_failed {
             stop_reason = Some(
                 if shutdown_signal(opts.shutdown.as_ref()).is_some() {
@@ -2239,15 +2411,17 @@ where
         }
 
         verify_report =
-            run_verify_with_shutdown(cmd, opts.verify_timeout, opts.shutdown.clone()).await;
+            run_verify_with_signals(cmd, opts.verify_timeout, cancel, opts.shutdown.clone()).await;
     }
 
     let mut commit = None;
     let mut commit_error = None;
-    if verify_report.passed {
+    if verify_report.passed && !is_cancelled() {
         stop_reason = Some("passed".to_string());
     } else if stop_reason.is_none() {
-        if let Some(sig) = shutdown_signal(opts.shutdown.as_ref()) {
+        if is_cancelled() {
+            stop_reason = Some("cancelled".to_string());
+        } else if let Some(sig) = shutdown_signal(opts.shutdown.as_ref()) {
             repair_errors.push(RepairError {
                 path: None,
                 error: format!("interrupted by {}", signal_label(sig)),
@@ -2261,7 +2435,7 @@ where
     verify_report.stop_reason = stop_reason;
     verify_report.repair_errors = repair_errors;
 
-    let undo_saved = if !verify_report.passed {
+    let undo_saved = if !verify_report.passed || is_cancelled() {
         let rollback_items: Vec<(&Path, &str)> = touched
             .iter()
             .filter_map(|&idx| {
@@ -2319,7 +2493,22 @@ async fn commit_staged_writes_with<F>(
 where
     F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
 {
-    if !opts.write || opts.dry_run {
+    commit_staged_writes_inner(entries, opts, selected, None, writer).await
+}
+
+async fn commit_staged_writes_inner<F>(
+    entries: &mut [(&Path, &mut FileReport)],
+    opts: &RunOptions,
+    selected: Option<&[bool]>,
+    verify_progress_total: Option<u64>,
+    writer: F,
+) -> PostWriteOutcome
+where
+    F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
+{
+    let cancel = opts.cancel.as_ref();
+    let is_cancelled = || cancel.is_some_and(CancelSignal::is_cancelled);
+    if !opts.write || opts.dry_run || is_cancelled() {
         return PostWriteOutcome::default();
     }
 
@@ -2364,6 +2553,43 @@ where
         }
     }
 
+    if is_cancelled() {
+        let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+        let originals: Vec<(PathBuf, String)> = entries
+            .iter()
+            .filter_map(|(path, report)| {
+                if !report.written {
+                    return None;
+                }
+                let orig = report.original()?;
+                if seen_paths.insert(path.to_path_buf()) {
+                    Some((path.to_path_buf(), orig.to_string()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !originals.is_empty() {
+            let items: Vec<(&Path, &str)> = originals
+                .iter()
+                .map(|(p, c)| (p.as_path(), c.as_str()))
+                .collect();
+            let results = write_atomic_many(&items, opts.concurrency).await;
+            let reverted: HashSet<PathBuf> = originals
+                .into_iter()
+                .zip(results)
+                .filter_map(|((p, _), r)| r.ok().map(|()| p))
+                .collect();
+            for (path, report) in entries.iter_mut() {
+                if report.written && reverted.contains(*path) {
+                    report.written = false;
+                    report.reverted = true;
+                }
+            }
+        }
+        return PostWriteOutcome::default();
+    }
+
     let verify_outcome = {
         let mut seen_paths: HashSet<&Path> = HashSet::new();
         let written: Vec<(&Path, &str)> = entries
@@ -2380,6 +2606,13 @@ where
                 }
             })
             .collect();
+        if let (Some(cmd), Some(sink), Some(total)) =
+            (&opts.verify, &opts.progress, verify_progress_total)
+        {
+            if !written.is_empty() && !is_cancelled() {
+                sink.emit(total, Some(total), format!("running verify: {cmd}"));
+            }
+        }
         verify_and_rollback(opts, &written).await
     };
 
@@ -2544,6 +2777,8 @@ where
     P: FnMut(ProgressEvent),
 {
     let started = Instant::now();
+    let cancel = opts.cancel.as_ref();
+    let is_cancelled = || cancel.is_some_and(CancelSignal::is_cancelled);
     // Writing one file from two jobs would race; refuse the later duplicates.
     let dups = if opts.write || opts.check_duplicates {
         match normalized_paths {
@@ -2556,12 +2791,40 @@ where
     } else {
         vec![None; jobs.len()]
     };
+    let has_verify = opts.write && !opts.dry_run && opts.verify.is_some();
+    let mcp_total = jobs.len() as u64 + u64::from(has_verify);
     let concurrency = if opts.dry_run { 1 } else { opts.concurrency };
     let sem = permits.unwrap_or_else(|| Arc::new(Semaphore::new(concurrency.max(1))));
     let total = jobs.len();
     let mut completed = 0usize;
     let mut failed_count = 0usize;
-    let mut files: Vec<FileReport> = run_unordered_in_order_with_progress(
+    let on_complete = (on_progress.is_some() || opts.progress.is_some()).then_some(
+        move |_idx: usize, report: &FileReport| {
+            completed += 1;
+            if !report.ok {
+                failed_count += 1;
+            }
+            if let Some(cb) = on_progress.as_mut() {
+                cb(ProgressEvent {
+                    completed,
+                    total,
+                    failed: failed_count,
+                    label: report.path.clone(),
+                });
+            }
+            if let Some(sink) = &opts.progress {
+                if !cancel.is_some_and(CancelSignal::is_cancelled) {
+                    let status = if report.ok { "completed" } else { "failed" };
+                    sink.emit(
+                        completed as u64,
+                        Some(mcp_total),
+                        format!("{status} {}", report.path),
+                    );
+                }
+            }
+        },
+    );
+    let jobs_fut = run_unordered_in_order_with_progress(
         0..jobs.len(),
         concurrency,
         opts.shutdown.clone(),
@@ -2575,22 +2838,25 @@ where
                 }
             }
         },
-        on_progress.as_mut().map(|cb| {
-            move |_idx: usize, report: &FileReport| {
-                completed += 1;
-                if !report.ok {
-                    failed_count += 1;
-                }
-                cb(ProgressEvent {
-                    completed,
-                    total,
-                    failed: failed_count,
-                    label: report.path.clone(),
-                });
-            }
-        }),
-    )
-    .await;
+        on_complete,
+    );
+    let mut files: Vec<FileReport> = tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel) => {
+            return RunReport {
+                ok: false,
+                dry_run: opts.dry_run,
+                files: Vec::new(),
+                verify: None,
+                undo_saved: false,
+                commit: None,
+                error: None,
+                usage: Usage::default(),
+                wall_ms: started.elapsed().as_millis() as u64,
+            };
+        }
+        files = jobs_fut => files,
+    };
 
     let mut usage = Usage::default();
     for f in &files {
@@ -2637,12 +2903,14 @@ where
             Some(&mut usage),
             None,
             None::<ConfirmRepairFn>,
+            Some(mcp_total),
             writer,
         )
         .await
     };
 
-    let ok = shutdown_signal(opts.shutdown.as_ref()).is_none()
+    let ok = !is_cancelled()
+        && shutdown_signal(opts.shutdown.as_ref()).is_none()
         && files.iter().all(|f| f.ok)
         && post.verify.as_ref().is_none_or(|v| v.passed)
         && post.commit_error.is_none();

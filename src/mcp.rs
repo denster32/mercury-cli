@@ -25,7 +25,10 @@ use tokio::task::JoinSet;
 
 use crate::batch;
 use crate::config;
-use crate::ops::{self, ExecOverrides, FileJob, FileTask, RunOptions, VerifyOptions};
+use crate::ops::{
+    self, CancelHandle, CancelSignal, ExecOverrides, FileJob, FileTask, ProgressSink, RunOptions,
+    VerifyOptions,
+};
 use crate::provider::Client;
 use crate::tasks::{self, GenRequest, SchemaInput};
 use crate::undo;
@@ -1182,6 +1185,16 @@ fn parse_args<T: ToolArgs>(tool: &str, args: &Value) -> Result<T> {
     serde_json::from_value(args.clone()).with_context(|| format!("invalid arguments for `{tool}`"))
 }
 
+type ActiveMap = Arc<StdMutex<HashMap<String, (u64, CancelHandle)>>>;
+
+fn request_id_key(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(format!("s:{s}")),
+        Value::Number(n) => Some(format!("n:{n}")),
+        _ => None,
+    }
+}
+
 const PROGRESS_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 const PROGRESS_FLUSH_BYTES: usize = 4 * 1024;
 const STDOUT_CHANNEL_CAPACITY: usize = 256;
@@ -1221,6 +1234,13 @@ impl StdoutWriter {
             .send(bytes)
             .await
             .map_err(|_| anyhow::anyhow!("stdout writer closed"))
+    }
+
+    fn try_write_value(&self, value: &Value) {
+        if let Ok(mut bytes) = serde_json::to_vec(value) {
+            bytes.push(b'\n');
+            let _ = self.tx.try_send(bytes);
+        }
     }
 }
 
@@ -1385,11 +1405,65 @@ fn extract_progress_token(params: &Value) -> Option<Value> {
         .cloned()
 }
 
+fn progress_notification(
+    token: &Value,
+    progress: u64,
+    total: Option<u64>,
+    message: Option<&str>,
+) -> Value {
+    let mut params = json!({ "progressToken": token, "progress": progress });
+    if let Some(t) = total {
+        params["total"] = json!(t);
+    }
+    if let Some(m) = message {
+        params["message"] = json!(m);
+    }
+    json!({ "jsonrpc": "2.0", "method": "notifications/progress", "params": params })
+}
+
+#[derive(Default)]
+struct CallContext {
+    stdout: Option<StdoutWriter>,
+    progress_token: Option<Value>,
+    cancel: Option<CancelSignal>,
+}
+
+impl CallContext {
+    fn is_cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(CancelSignal::is_cancelled)
+    }
+
+    fn progress_emitter(&self) -> Option<ProgressEmitter> {
+        Some(ProgressEmitter {
+            token: self.progress_token.clone()?,
+            stdout: self.stdout.clone()?,
+        })
+    }
+
+    fn progress_sink(&self) -> Option<ProgressSink> {
+        let token = self.progress_token.clone()?;
+        let stdout = self.stdout.clone()?;
+        let cancel = self.cancel.clone();
+        Some(ProgressSink::new(move |progress, total, message| {
+            if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+                return;
+            }
+            stdout.try_write_value(&progress_notification(
+                &token,
+                progress,
+                total,
+                Some(&message),
+            ));
+        }))
+    }
+}
+
 async fn generate_with_progress(
     client: &Client,
     req: &GenRequest,
     emitter: ProgressEmitter,
-) -> Result<tasks::GenResult> {
+    cancel: Option<&CancelSignal>,
+) -> Result<Option<tasks::GenResult>> {
     let state = ProgressState::new(req.schema.is_some(), PROGRESS_FLUSH_BYTES);
     let forwarder = tokio::spawn(run_progress_forwarder(
         Arc::clone(&state),
@@ -1398,8 +1472,20 @@ async fn generate_with_progress(
     ));
 
     let res = {
-        let mut sink = |delta: &str| state.push(delta);
-        tasks::generate_stream(client, req, &mut sink).await
+        let cancel_sink = cancel.cloned();
+        let mut sink = |delta: &str| {
+            if !cancel_sink.as_ref().is_some_and(CancelSignal::is_cancelled) {
+                state.push(delta);
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = ops::wait_cancelled(cancel) => {
+                forwarder.abort();
+                return Ok(None);
+            }
+            res = tasks::generate_stream(client, req, &mut sink) => res,
+        }
     };
     state.close();
     let _ = forwarder.await;
@@ -1414,7 +1500,7 @@ async fn generate_with_progress(
     } else if req.code_only {
         r.output = tasks::extract_code(&r.output);
     }
-    Ok(r)
+    Ok(Some(r))
 }
 
 fn scope_call_client(
@@ -1539,6 +1625,7 @@ fn build_status_report(client: &Client, base: &RunOptions) -> Value {
 }
 
 struct FileToolExec<'a> {
+    llm_permits: Option<&'a Arc<Semaphore>>,
     context_files: &'a [PathBuf],
     include_ignored: bool,
     overrides: &'a ExecOverrides,
@@ -1565,11 +1652,11 @@ async fn run_file_tool(
     client: &Client,
     base: &RunOptions,
     locks: &WorkspaceLocks,
-    llm_permits: Option<&Arc<Semaphore>>,
     files: Vec<PathBuf>,
     exec: FileToolExec<'_>,
     task: FileTask,
-) -> std::result::Result<(Value, bool), McpError> {
+    ctx: &CallContext,
+) -> std::result::Result<Option<(Value, bool)>, McpError> {
     validate_commit_message(exec.commit_message.as_deref())?;
     let client = scope_call_client(client, exec.overrides)?;
     let dry_run = base.dry_run || exec.dry_run;
@@ -1589,9 +1676,11 @@ async fn run_file_tool(
     .await
     .map_err(classify_mcp_error)?;
     let (_guard, normalized_paths) = if write && !dry_run {
-        locks
-            .acquire(exec.verify.verify.is_some() || auto_commit, &files)
-            .await
+        tokio::select! {
+            biased;
+            _ = ops::wait_cancelled(ctx.cancel.as_ref()) => return Ok(None),
+            g = locks.acquire(exec.verify.verify.is_some() || auto_commit, &files) => g,
+        }
     } else {
         (None, None)
     };
@@ -1614,6 +1703,8 @@ async fn run_file_tool(
     let mut opts = base.with_overrides(exec.overrides, Some(exec.verify));
     opts.dry_run = dry_run;
     opts.context = context;
+    opts.progress = ctx.progress_sink();
+    opts.cancel = ctx.cancel.clone();
     opts.auto_commit = write && !dry_run && auto_commit;
     opts.commit_message = exec.commit_message;
     opts.commit_command = Some(command_kind.to_string());
@@ -1624,11 +1715,14 @@ async fn run_file_tool(
         &jobs,
         &opts,
         normalized_paths.as_deref(),
-        llm_permits.cloned(),
+        exec.llm_permits.cloned(),
     )
     .await;
+    if ctx.is_cancelled() {
+        return Ok(None);
+    }
     let value = serde_json::to_value(&report).map_err(|e| McpError::ToolExecution(e.into()))?;
-    Ok((value, report.ok))
+    Ok(Some((value, report.ok)))
 }
 
 async fn call_tool(
@@ -1636,10 +1730,13 @@ async fn call_tool(
     base: &RunOptions,
     locks: &WorkspaceLocks,
     llm_permits: Option<&Arc<Semaphore>>,
-    progress: Option<ProgressEmitter>,
     name: &str,
     args: &Value,
-) -> std::result::Result<(Value, bool), McpError> {
+    ctx: &CallContext,
+) -> std::result::Result<Option<(Value, bool)>, McpError> {
+    if ctx.is_cancelled() {
+        return Ok(None);
+    }
     match name {
         "mercury_edit" => {
             let parsed: EditArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
@@ -1674,6 +1771,7 @@ async fn call_tool(
                 .map_err(McpError::InvalidParams)?;
             let resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
             let exec = FileToolExec {
+                llm_permits,
                 context_files: &parsed.context_files,
                 include_ignored: parsed.include_ignored,
                 overrides: &parsed.overrides,
@@ -1697,10 +1795,10 @@ async fn call_tool(
                 &resolved.client,
                 &resolved.base,
                 locks,
-                llm_permits,
                 files,
                 exec,
                 task,
+                ctx,
             )
             .await
         }
@@ -1746,6 +1844,7 @@ async fn call_tool(
             .map_err(classify_mcp_error)?;
             let resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
             let exec = FileToolExec {
+                llm_permits,
                 context_files: &parsed.context_files,
                 include_ignored: parsed.include_ignored,
                 overrides: &parsed.overrides,
@@ -1766,10 +1865,10 @@ async fn call_tool(
                 &resolved.client,
                 &resolved.base,
                 locks,
-                llm_permits,
                 files,
                 exec,
                 task,
+                ctx,
             )
             .await
         }
@@ -1824,18 +1923,35 @@ async fn call_tool(
                 let val = preview
                     .to_json_envelope()
                     .map_err(McpError::ToolExecution)?;
-                return Ok((val, true));
+                return Ok(Some((val, true)));
             }
             let _permit = match llm_permits {
-                Some(sem) => Some(sem.acquire().await.expect("semaphore open")),
+                Some(sem) => tokio::select! {
+                    biased;
+                    _ = ops::wait_cancelled(ctx.cancel.as_ref()) => return Ok(None),
+                    p = sem.acquire() => Some(p.expect("semaphore open")),
+                },
                 None => None,
             };
-            let res = match progress {
-                Some(emitter) => generate_with_progress(&client, &req, emitter).await,
-                None => tasks::generate(&client, &req).await,
+            let r = if let Some(emitter) = ctx.progress_emitter() {
+                match generate_with_progress(&client, &req, emitter, ctx.cancel.as_ref())
+                    .await
+                    .map_err(McpError::ToolExecution)?
+                {
+                    Some(r) => r,
+                    None => return Ok(None),
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = ops::wait_cancelled(ctx.cancel.as_ref()) => return Ok(None),
+                    res = tasks::generate(&client, &req) => res.map_err(McpError::ToolExecution)?,
+                }
             };
             drop(_permit);
-            let r = res.map_err(McpError::ToolExecution)?;
+            if ctx.is_cancelled() {
+                return Ok(None);
+            }
             let ok = !r.truncated;
             let mut val =
                 serde_json::to_value(&r).map_err(|e| McpError::ToolExecution(e.into()))?;
@@ -1846,7 +1962,7 @@ async fn call_tool(
                     crate::ErrorInfo::output_truncated().insert_into(obj);
                 }
             }
-            Ok((val, ok))
+            Ok(Some((val, ok)))
         }
         "mercury_batch" => {
             let parsed: BatchArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
@@ -1880,9 +1996,11 @@ async fn call_tool(
                 Vec::new()
             };
             let (_guard, normalized_paths) = if write && !dry_run {
-                locks
-                    .acquire(parsed.verify.verify.is_some() || auto_commit, &target_paths)
-                    .await
+                tokio::select! {
+                    biased;
+                    _ = ops::wait_cancelled(ctx.cancel.as_ref()) => return Ok(None),
+                    g = locks.acquire(parsed.verify.verify.is_some() || auto_commit, &target_paths) => g,
+                }
             } else {
                 (None, None)
             };
@@ -1898,6 +2016,8 @@ async fn call_tool(
             }
             opts.skip_safety_guards = parsed.skip_safety_guards;
             opts.fail_fast = base.fail_fast || parsed.fail_fast;
+            opts.progress = ctx.progress_sink();
+            opts.cancel = ctx.cancel.clone();
             opts.auto_commit = write && !dry_run && auto_commit;
             opts.commit_message = parsed.commit_message;
             opts.commit_command = Some("batch".to_string());
@@ -1911,21 +2031,29 @@ async fn call_tool(
                 llm_permits.cloned(),
             )
             .await;
+            if ctx.is_cancelled() {
+                return Ok(None);
+            }
             report
                 .to_json_envelope(dry_run)
+                .map(Some)
                 .map_err(McpError::ToolExecution)
         }
         "mercury_status" => {
             let _parsed: StatusArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
             let resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
             let value = build_status_report(&resolved.client, &resolved.base);
-            Ok((value, true))
+            Ok(Some((value, true)))
         }
         "mercury_undo" => {
             let parsed: UndoArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
             let dry_run = base.dry_run || parsed.dry_run;
             let _guard = if !dry_run {
-                Some(locks.acquire_exclusive().await)
+                tokio::select! {
+                    biased;
+                    _ = ops::wait_cancelled(ctx.cancel.as_ref()) => return Ok(None),
+                    g = locks.acquire_exclusive() => Some(g),
+                }
             } else {
                 None
             };
@@ -1945,9 +2073,12 @@ async fn call_tool(
             )
             .await
             .map_err(McpError::ToolExecution)?;
+            if ctx.is_cancelled() {
+                return Ok(None);
+            }
             let value =
                 serde_json::to_value(&report).map_err(|e| McpError::ToolExecution(e.into()))?;
-            Ok((value, report.ok))
+            Ok(Some((value, report.ok)))
         }
         other => Err(McpError::InvalidParams(anyhow::anyhow!(
             "unknown tool `{other}`"
@@ -1998,6 +2129,23 @@ async fn handle_with_resolver_and_locks(
     stdout: Option<&StdoutWriter>,
     msg: &Value,
 ) -> Option<Value> {
+    let progress_token = msg.get("params").and_then(extract_progress_token);
+    let ctx = CallContext {
+        stdout: stdout.cloned(),
+        progress_token,
+        cancel: None,
+    };
+    handle_with_ctx(resolver, base, locks, llm_permits, msg, ctx).await
+}
+
+async fn handle_with_ctx(
+    resolver: &dyn ClientResolver,
+    base: &RunOptions,
+    locks: &WorkspaceLocks,
+    llm_permits: Option<&Arc<Semaphore>>,
+    msg: &Value,
+    ctx: CallContext,
+) -> Option<Value> {
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     // Notifications (no id) get no response.
     let id = msg.get("id").cloned()?;
@@ -2031,20 +2179,15 @@ async fn handle_with_resolver_and_locks(
                     "`arguments` must be a JSON object"
                 ))),
             };
-            let progress = stdout.and_then(|out| {
-                extract_progress_token(&msg["params"]).map(|token| ProgressEmitter {
-                    token,
-                    stdout: out.clone(),
-                })
-            });
             let outcome = match (name_res, args_res) {
                 (Ok(name), Ok(args)) => {
-                    call_tool(resolver, base, locks, llm_permits, progress, name, &args).await
+                    call_tool(resolver, base, locks, llm_permits, name, &args, &ctx).await
                 }
                 (Err(e), _) | (_, Err(e)) => Err(e),
             };
             match outcome {
-                Ok((value, ok)) => response(
+                Ok(None) => return None,
+                Ok(Some((value, ok))) => response(
                     id,
                     json!({
                         "content": [{ "type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default() }],
@@ -2052,6 +2195,7 @@ async fn handle_with_resolver_and_locks(
                         "isError": !ok
                     }),
                 ),
+                Err(_) if ctx.is_cancelled() => return None,
                 Err(McpError::InvalidParams(e)) => error(id, -32602, format!("{e:#}")),
                 Err(McpError::ToolExecution(e)) => {
                     let msg = format!("{e:#}");
@@ -2071,6 +2215,33 @@ async fn handle_with_resolver_and_locks(
     })
 }
 
+struct ActiveGuard {
+    active: ActiveMap,
+    id: String,
+    generation: u64,
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        let mut map = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(&self.id)
+            .is_some_and(|(g, _)| *g == self.generation)
+        {
+            map.remove(&self.id);
+        }
+    }
+}
+
+fn handle_join_result(res: std::result::Result<Result<()>, tokio::task::JoinError>) -> Result<()> {
+    match res {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e),
+        Err(e) if e.is_cancelled() => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 async fn write_reply(stdout: &StdoutWriter, reply: &Value) -> Result<()> {
     stdout.write_value(reply).await
 }
@@ -2083,27 +2254,67 @@ pub async fn serve(resolver: Arc<dyn ClientResolver>, base: RunOptions) -> Resul
     let locks = Arc::new(WorkspaceLocks::default());
     let sem = Arc::new(Semaphore::new(base.concurrency.max(1)));
     let llm_sem = Arc::new(Semaphore::new(base.concurrency.max(1)));
+    let active: ActiveMap = Arc::new(StdMutex::new(HashMap::new()));
+    let mut next_gen = 0u64;
     let mut tasks = JoinSet::new();
 
     loop {
-        let next = tokio::select! {
+        let line = tokio::select! {
             biased;
             _ = ops::wait_for_shutdown(&mut shutdown) => break,
-            line = lines.next_line() => line?,
+            line = lines.next_line() => match line? {
+                Some(line) => line,
+                None => break,
+            },
+            Some(res) = tasks.join_next(), if !tasks.is_empty() => {
+                handle_join_result(res)?;
+                continue;
+            }
         };
-        let Some(line) = next else {
-            break;
-        };
-        while let Some(res) = tasks.try_join_next() {
-            res??;
-        }
         if line.trim().is_empty() {
             continue;
         }
         match serde_json::from_str::<Value>(&line) {
             Ok(msg) => {
-                let is_tool_call = msg.get("method").and_then(Value::as_str) == Some("tools/call")
-                    && msg.get("id").is_some();
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                if method == "notifications/cancelled" {
+                    if let Some(key) = msg
+                        .get("params")
+                        .and_then(|p| p.get("requestId"))
+                        .and_then(request_id_key)
+                    {
+                        if let Some((_, h)) =
+                            active.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
+                        {
+                            h.cancel();
+                        }
+                    }
+                    continue;
+                }
+                let is_tool_call = method == "tools/call" && msg.get("id").is_some();
+                let (cancel, guard) = is_tool_call
+                    .then(|| msg.get("id").and_then(request_id_key))
+                    .flatten()
+                    .map(|id| {
+                        let (handle, signal) = ops::cancel_pair();
+                        next_gen += 1;
+                        active
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(id.clone(), (next_gen, handle));
+                        (
+                            Some(signal),
+                            Some(ActiveGuard {
+                                active: Arc::clone(&active),
+                                id,
+                                generation: next_gen,
+                            }),
+                        )
+                    })
+                    .unwrap_or((None, None));
+                let progress_token = is_tool_call
+                    .then(|| msg.get("params").and_then(extract_progress_token))
+                    .flatten();
                 let resolver = Arc::clone(&resolver);
                 let base = Arc::clone(&base);
                 let locks = Arc::clone(&locks);
@@ -2111,11 +2322,13 @@ pub async fn serve(resolver: Arc<dyn ClientResolver>, base: RunOptions) -> Resul
                 let sem = Arc::clone(&sem);
                 let llm_sem = Arc::clone(&llm_sem);
                 tasks.spawn(async move {
+                    let _guard = guard;
                     let _permit = if is_tool_call {
                         let mut rx = base.shutdown.clone();
                         tokio::select! {
                             biased;
                             _ = ops::wait_for_shutdown(&mut rx) => return Ok(()),
+                            _ = ops::wait_cancelled(cancel.as_ref()) => return Ok(()),
                             permit = sem.acquire_owned() => Some(permit.expect("semaphore open")),
                         }
                     } else {
@@ -2124,24 +2337,28 @@ pub async fn serve(resolver: Arc<dyn ClientResolver>, base: RunOptions) -> Resul
                     if ops::shutdown_signal(base.shutdown.as_ref()).is_some() {
                         return Ok(());
                     }
-                    if let Some(reply) = handle_with_resolver_and_locks(
-                        resolver.as_ref(),
-                        &base,
-                        &locks,
-                        Some(&llm_sem),
-                        Some(&stdout),
-                        &msg,
-                    )
-                    .await
+                    let ctx = CallContext {
+                        stdout: Some(stdout.clone()),
+                        progress_token,
+                        cancel: cancel.clone(),
+                    };
+                    if let Some(reply) =
+                        handle_with_ctx(resolver.as_ref(), &base, &locks, Some(&llm_sem), &msg, ctx)
+                            .await
                     {
-                        write_reply(&stdout, &reply).await?;
+                        if !cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+                            write_reply(&stdout, &reply).await?;
+                        }
                     }
                     Ok::<(), anyhow::Error>(())
                 });
             }
             Err(e) => {
-                let reply = error(Value::Null, -32700, format!("parse error: {e}"));
-                write_reply(&stdout, &reply).await?;
+                write_reply(
+                    &stdout,
+                    &error(Value::Null, -32700, format!("parse error: {e}")),
+                )
+                .await?;
             }
         }
     }
@@ -2155,6 +2372,7 @@ pub async fn serve(resolver: Arc<dyn ClientResolver>, base: RunOptions) -> Resul
                     first_err = Some(e);
                 }
             }
+            Err(e) if e.is_cancelled() => {}
             Err(e) => {
                 if first_err.is_none() {
                     first_err = Some(e.into());
@@ -3781,8 +3999,9 @@ mod tests {
             stdout,
         };
         tasks::reset_schema_compile_count();
-        let res = generate_with_progress(&client, &req, emitter)
+        let res = generate_with_progress(&client, &req, emitter, None)
             .await
+            .unwrap()
             .unwrap();
         writer_handle.await.unwrap().unwrap();
         assert_eq!(res.output, r#"{"ok":true}"#);
