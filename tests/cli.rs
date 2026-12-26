@@ -23830,6 +23830,38 @@ fn chat_multiturn_streams_passes_history_attaches_context_once_and_exits_cleanly
         .success();
 }
 
+/// Read every saved conversation turn from the per-conversation store that
+/// sits beside `conv_file`, oldest conversation first, turns in file order.
+fn stored_conversation_turns(conv_file: &Path) -> Vec<Value> {
+    let dir = conv_file.with_extension("");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut convs: Vec<Vec<Value>> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .map(|p| {
+            std::fs::read_to_string(p)
+                .unwrap()
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        })
+        .collect();
+    convs.sort_by(|a: &Vec<Value>, b: &Vec<Value>| {
+        let ts = |c: &Vec<Value>| {
+            c.first()
+                .and_then(|t| t["timestamp"].as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        ts(a).cmp(&ts(b))
+    });
+    convs.into_iter().flatten().collect()
+}
+
 #[test]
 fn chat_multiline_slash_and_triple_quotes_and_reset_and_help() {
     let dir = tempfile::tempdir().unwrap();
@@ -23887,11 +23919,7 @@ fn chat_multiline_slash_and_triple_quotes_and_reset_and_help() {
     );
 
     // Persisted conversations should have a new conversation_id after /reset.
-    let turns: Vec<Value> = std::fs::read_to_string(&conv_file)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+    let turns: Vec<Value> = stored_conversation_turns(&conv_file);
     assert_eq!(turns.len(), 3);
     assert_eq!(turns[0]["conversation_id"], turns[1]["conversation_id"]);
     assert_ne!(turns[1]["conversation_id"], turns[2]["conversation_id"]);
@@ -23952,11 +23980,7 @@ fn chat_continue_and_cid_resume_and_persist_with_history_and_skip_truncated() {
     assert!(chat_stderr.contains("cut off"), "got stderr: {chat_stderr}");
 
     // Only the initial gen turn and the non-truncated chat turn should be saved.
-    let turns: Vec<Value> = std::fs::read_to_string(&conv_file)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+    let turns: Vec<Value> = stored_conversation_turns(&conv_file);
     assert_eq!(
         turns.len(),
         2,
@@ -23973,11 +23997,7 @@ fn chat_continue_and_cid_resume_and_persist_with_history_and_skip_truncated() {
         .assert()
         .success();
 
-    let turns_after: Vec<Value> = std::fs::read_to_string(&conv_file)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+    let turns_after: Vec<Value> = stored_conversation_turns(&conv_file);
     assert_eq!(turns_after.len(), 2, "--no-log must not persist chat turns");
 
     let reqs = stub.requests.lock().unwrap();
