@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fmt::Write as _;
+use std::future::Future;
 use std::io::Write;
 use std::path::Path;
 
@@ -13,6 +14,7 @@ use anyhow::{bail, Context, Result};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
 use crate::config::{self, Config, ConfigFile, Provider};
+use crate::keys;
 use crate::ops::{self, ShutdownRx};
 
 /// Result of a completed interactive `mercury init` session.
@@ -24,7 +26,7 @@ pub struct WizardResult {
     pub provider_name: String,
     /// Environment variable name for the API key, if any (never a literal secret).
     pub api_key_env: Option<String>,
-    /// Whether `api_key_env` is already set and non-empty in the environment.
+    /// Whether `api_key_env` is set in the environment or `keys.json` (including keys saved during the wizard).
     pub api_key_is_set: bool,
 }
 
@@ -57,16 +59,28 @@ impl PresetChoice {
     }
 }
 
-/// Run the interactive init wizard against real process environment variables.
+/// Run the interactive init wizard against real process environment variables and `keys.json`.
 pub async fn run_wizard(
     reader: &mut (impl AsyncBufRead + Unpin),
     writer: &mut impl Write,
     shutdown: Option<ShutdownRx>,
 ) -> Result<WizardResult> {
     let presets = config::presets();
-    run_wizard_with_env(reader, writer, &presets, shutdown, |name| {
-        env::var(name).ok().filter(|v| !v.trim().is_empty())
-    })
+    run_wizard_with_key_store(
+        reader,
+        writer,
+        &presets,
+        shutdown,
+        |name| {
+            lookup_env_or_keys(
+                name,
+                |k| env::var(k).ok().filter(|v| !v.trim().is_empty()),
+                keys::lookup_key,
+            )
+        },
+        |key_name, rx| async move { keys::read_secret_tty(&key_name, rx).await },
+        |key_name, secret| async move { save_key_to_default_store(&key_name, &secret).await },
+    )
     .await
 }
 
@@ -75,11 +89,41 @@ pub async fn run_wizard_with_env<F>(
     reader: &mut (impl AsyncBufRead + Unpin),
     writer: &mut impl Write,
     presets: &BTreeMap<String, Provider>,
-    mut shutdown: Option<ShutdownRx>,
+    shutdown: Option<ShutdownRx>,
     env_var: F,
 ) -> Result<WizardResult>
 where
     F: Fn(&str) -> Option<String>,
+{
+    run_wizard_with_key_store(
+        reader,
+        writer,
+        presets,
+        shutdown,
+        env_var,
+        |key_name, rx| async move { keys::read_secret_tty(&key_name, rx).await },
+        |key_name, secret| async move { save_key_to_default_store(&key_name, &secret).await },
+    )
+    .await
+}
+
+/// Run the interactive init wizard with injected presets, key lookup, hidden secret reader,
+/// and persistent key saver.
+pub async fn run_wizard_with_key_store<F, RS, RSFut, SK, SKFut>(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    writer: &mut impl Write,
+    presets: &BTreeMap<String, Provider>,
+    mut shutdown: Option<ShutdownRx>,
+    env_var: F,
+    mut read_secret: RS,
+    mut save_key: SK,
+) -> Result<WizardResult>
+where
+    F: Fn(&str) -> Option<String>,
+    RS: FnMut(String, Option<ShutdownRx>) -> RSFut,
+    RSFut: Future<Output = Result<String>>,
+    SK: FnMut(String, String) -> SKFut,
+    SKFut: Future<Output = Result<()>>,
 {
     let local_set = env_var("MERCURY_LOCAL_URL").is_some();
     let zenmux_set = env_var("ZENMUX_API_KEY").is_some();
@@ -249,9 +293,31 @@ where
     let parsed: ConfigFile = toml::from_str(&toml).context("generated config is not valid TOML")?;
     Config::from_file(parsed, vec![]).context("generated config failed validation")?;
 
-    let api_key_is_set = api_key_env
+    let mut api_key_is_set = api_key_env
         .as_deref()
         .is_some_and(|name| env_var(name).is_some());
+
+    if let Some(env_name) = api_key_env.as_deref() {
+        if !api_key_is_set
+            && prompt_bool(
+                reader,
+                writer,
+                &mut shutdown,
+                &format!("Save `{env_name}` to `keys.json` now?"),
+                false,
+            )
+            .await?
+        {
+            if let Some(sig) = ops::shutdown_signal(shutdown.as_ref()) {
+                bail!("interrupted by {}", ops::signal_label(sig));
+            }
+            let raw = read_secret(env_name.to_string(), shutdown.clone()).await?;
+            let secret = keys::validate_secret_input(&raw)?;
+            save_key(env_name.to_string(), secret).await?;
+            api_key_is_set = true;
+            writeln!(writer, "Saved `{env_name}` to `keys.json`.")?;
+        }
+    }
 
     Ok(WizardResult {
         toml,
@@ -261,6 +327,32 @@ where
     })
 }
 
+fn lookup_env_or_keys(
+    name: &str,
+    env_var: impl Fn(&str) -> Option<String>,
+    store_lookup: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if let Some(val) = env_var(name) {
+        return Some(val);
+    }
+    if name == "MERCURY_LOCAL_URL" {
+        return None;
+    }
+    store_lookup(name)
+}
+
+async fn save_key_to_path(path: &Path, key_name: &str, secret: &str) -> Result<()> {
+    let mut stored = keys::load_keys(path)?;
+    stored.insert(key_name.to_string(), secret.to_string());
+    keys::save_keys(path, &stored).await
+}
+
+async fn save_key_to_default_store(key_name: &str, secret: &str) -> Result<()> {
+    let path = keys::default_keys_path()
+        .context("cannot resolve key store path (set MERCURY_KEYS_FILE or HOME)")?;
+    save_key_to_path(&path, key_name, secret).await
+}
+
 /// Format the post-write next-steps guidance for interactive `mercury init`.
 pub fn format_next_steps(path: &Path, result: &WizardResult) -> String {
     let mut out = format!("wrote {}\n", path.display());
@@ -268,7 +360,8 @@ pub fn format_next_steps(path: &Path, result: &WizardResult) -> String {
         Some(env_name) if !result.api_key_is_set => {
             let _ = write!(
                 out,
-                "\nNext steps:\n  1. Export your API key:\n     export {env_name}=...\n  2. Run `mercury doctor` to verify your setup.\n"
+                "\nNext steps:\n  1. Save your API key:\n     mercury keys set {}\n     export {env_name}=...  # or set via environment variable for temporary/headless sessions\n  2. Run `mercury doctor` to verify your setup.\n",
+                result.provider_name
             );
         }
         _ => out.push_str("\nNext steps:\n  Run `mercury doctor` to verify your setup.\n"),
@@ -364,7 +457,7 @@ fn render_config(
     };
     let mut out = String::from(
         "# Mercury config. Generated by `mercury init`.\n\
-         # Every provider is an OpenAI-compatible /chat/completions endpoint; API keys stay in env vars.\n\n",
+         # Every provider is an OpenAI-compatible /chat/completions endpoint; API keys stay in keys.json or env vars.\n\n",
     );
     let _ = writeln!(out, "default = {}", toml_str(default_val));
     if !set_as_default && is_custom && !matches!(provider_name, "local" | "zenmux" | "openrouter") {
@@ -459,7 +552,7 @@ mod tests {
 
     #[tokio::test]
     async fn enter_accepts_default_zenmux_preset_when_no_env_set() {
-        let input = "\n\n\n\n\n";
+        let input = "\n\n\n\n\n\n";
         let mut reader = Cursor::new(input.as_bytes());
         let mut writer = Vec::new();
         let res = run_wizard_with_env(&mut reader, &mut writer, &test_presets(), None, |_| None)
@@ -481,7 +574,16 @@ mod tests {
 
         let steps = format_next_steps(Path::new(".mercury.toml"), &res);
         assert!(steps.starts_with("wrote .mercury.toml\n"));
-        assert!(steps.contains("export ZENMUX_API_KEY=..."));
+        let keys_set_idx = steps
+            .find("mercury keys set zenmux")
+            .expect("expected mercury keys set recommendation");
+        let export_idx = steps
+            .find("export ZENMUX_API_KEY=...")
+            .expect("expected secondary export option");
+        assert!(
+            keys_set_idx < export_idx,
+            "expected `mercury keys set` before `export`: {steps}"
+        );
         assert!(steps.contains("mercury doctor"));
     }
 
@@ -503,6 +605,7 @@ mod tests {
         assert!(res.api_key_is_set);
 
         let steps = format_next_steps(Path::new(".mercury.toml"), &res);
+        assert!(!steps.contains("mercury keys set"));
         assert!(!steps.contains("export OPENROUTER_API_KEY"));
         assert!(steps.contains("mercury doctor"));
     }
@@ -543,6 +646,7 @@ mod tests {
             "sk-secret-123\n",
             "MY_LLM_KEY\n",
             "y\n",
+            "n\n",
             "n\n",
         );
         let mut reader = Cursor::new(input.as_bytes());
@@ -621,5 +725,214 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("interrupted by SIGINT"));
+    }
+
+    #[test]
+    fn lookup_env_or_keys_prefers_env_falls_back_to_store_and_keeps_local_url_env_only() {
+        let env = |k: &str| (k == "ZENMUX_API_KEY").then(|| "from-env".to_string());
+        let store = |k: &str| match k {
+            "ZENMUX_API_KEY" => Some("from-store".to_string()),
+            "OPENROUTER_API_KEY" => Some("or-from-store".to_string()),
+            "MERCURY_LOCAL_URL" => Some("http://127.0.0.1:30000/v1".to_string()),
+            _ => None,
+        };
+
+        assert_eq!(
+            lookup_env_or_keys("ZENMUX_API_KEY", env, store).as_deref(),
+            Some("from-env")
+        );
+        assert_eq!(
+            lookup_env_or_keys("OPENROUTER_API_KEY", env, store).as_deref(),
+            Some("or-from-store")
+        );
+        assert_eq!(lookup_env_or_keys("MERCURY_LOCAL_URL", env, store), None);
+    }
+
+    #[tokio::test]
+    async fn stored_key_in_keys_json_selects_ready_preset_and_skips_key_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys_path = dir.path().join("keys.json");
+        let mut existing = BTreeMap::new();
+        existing.insert("OPENROUTER_API_KEY".to_string(), "sk-stored-or".to_string());
+        keys::save_keys(&keys_path, &existing).await.unwrap();
+
+        let input = "\n\n\n\n\n";
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut writer = Vec::new();
+        let res = run_wizard_with_key_store(
+            &mut reader,
+            &mut writer,
+            &test_presets(),
+            None,
+            |name| {
+                lookup_env_or_keys(
+                    name,
+                    |_| None,
+                    |k| keys::load_keys(&keys_path).ok()?.get(k).cloned(),
+                )
+            },
+            |_, _| async { panic!("secret reader should not be called when key is already set") },
+            |_, _| async { panic!("key saver should not be called when key is already set") },
+        )
+        .await
+        .unwrap();
+
+        let prompt_output = String::from_utf8(writer).unwrap();
+        assert!(prompt_output.contains("OPENROUTER_API_KEY: set"));
+        assert!(prompt_output.contains("ZENMUX_API_KEY: unset"));
+        assert!(!prompt_output.contains("Save `OPENROUTER_API_KEY` to `keys.json` now?"));
+        assert_eq!(res.provider_name, "openrouter");
+        assert!(res.api_key_is_set);
+
+        let steps = format_next_steps(Path::new(".mercury.toml"), &res);
+        assert!(!steps.contains("mercury keys set"));
+        assert!(!steps.contains("export OPENROUTER_API_KEY"));
+        assert!(steps.contains("mercury doctor"));
+    }
+
+    #[tokio::test]
+    async fn wizard_saves_missing_key_to_keys_json_preserving_existing_entries_without_leaking_secret(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let keys_path = dir.path().join("nested").join("keys.json");
+        let mut existing = BTreeMap::new();
+        existing.insert(
+            "OPENROUTER_API_KEY".to_string(),
+            "sk-existing-or".to_string(),
+        );
+        keys::save_keys(&keys_path, &existing).await.unwrap();
+
+        // Pick zenmux (2), accept default URL, model, env var, default provider, then `y` to save key.
+        let input = "2\n\n\n\n\ny\n";
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut writer = Vec::new();
+        let secret_val = "sk-zenmux-super-secret-9876";
+        let keys_path_for_save = keys_path.clone();
+
+        let res = run_wizard_with_key_store(
+            &mut reader,
+            &mut writer,
+            &test_presets(),
+            None,
+            |_| None,
+            |key_name, _| async move {
+                assert_eq!(key_name, "ZENMUX_API_KEY");
+                Ok(format!("  {secret_val}\n"))
+            },
+            move |key_name, secret| {
+                let path = keys_path_for_save.clone();
+                async move { save_key_to_path(&path, &key_name, &secret).await }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.provider_name, "zenmux");
+        assert_eq!(res.api_key_env.as_deref(), Some("ZENMUX_API_KEY"));
+        assert!(res.api_key_is_set);
+        assert!(!res.toml.contains(secret_val));
+
+        let prompt_output = String::from_utf8(writer).unwrap();
+        assert!(prompt_output.contains("Save `ZENMUX_API_KEY` to `keys.json` now?"));
+        assert!(prompt_output.contains("Saved `ZENMUX_API_KEY` to `keys.json`."));
+        assert!(!prompt_output.contains(secret_val));
+
+        let stored = keys::load_keys(&keys_path).unwrap();
+        assert_eq!(
+            stored.get("OPENROUTER_API_KEY").map(String::as_str),
+            Some("sk-existing-or")
+        );
+        assert_eq!(
+            stored.get("ZENMUX_API_KEY").map(String::as_str),
+            Some(secret_val)
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(&keys_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+        }
+
+        let steps = format_next_steps(Path::new(".mercury.toml"), &res);
+        assert!(!steps.contains("mercury keys set"));
+        assert!(!steps.contains("export ZENMUX_API_KEY"));
+        assert!(steps.contains("mercury doctor"));
+    }
+
+    #[tokio::test]
+    async fn skipping_key_save_recommends_mercury_keys_set_for_custom_provider() {
+        let input = concat!(
+            "4\n",
+            "my-llm\n",
+            "https://api.example.com/v1\n",
+            "my-model\n",
+            "MY_LLM_KEY\n",
+            "n\n",
+            "y\n",
+            "n\n",
+        );
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut writer = Vec::new();
+        let res = run_wizard_with_key_store(
+            &mut reader,
+            &mut writer,
+            &test_presets(),
+            None,
+            |_| None,
+            |_, _| async { panic!("secret reader should not be called when user declines") },
+            |_, _| async { panic!("key saver should not be called when user declines") },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.provider_name, "my-llm");
+        assert_eq!(res.api_key_env.as_deref(), Some("MY_LLM_KEY"));
+        assert!(!res.api_key_is_set);
+
+        let steps = format_next_steps(Path::new(".mercury.toml"), &res);
+        let keys_set_idx = steps
+            .find("mercury keys set my-llm")
+            .expect("expected mercury keys set hint for custom provider");
+        let export_idx = steps
+            .find("export MY_LLM_KEY=...")
+            .expect("expected secondary export hint");
+        assert!(keys_set_idx < export_idx);
+        assert!(steps.contains("mercury doctor"));
+    }
+
+    #[tokio::test]
+    async fn wizard_rejects_empty_and_multiline_secret_input_without_saving_or_leaking() {
+        for (bad_secret, expected_msg) in [
+            ("   \n", "API key cannot be empty"),
+            ("sk-line1\nsk-line2", "API key must not contain newlines"),
+        ] {
+            let input = "2\n\n\n\n\ny\n";
+            let mut reader = Cursor::new(input.as_bytes());
+            let mut writer = Vec::new();
+            let err = run_wizard_with_key_store(
+                &mut reader,
+                &mut writer,
+                &test_presets(),
+                None,
+                |_| None,
+                |_, _| async move { Ok(bad_secret.to_string()) },
+                |_, _| async { panic!("save_key must not be called for invalid secret input") },
+            )
+            .await
+            .unwrap_err();
+
+            assert!(
+                err.chain().any(|c| c.is::<crate::UsageError>()),
+                "expected UsageError for invalid secret: {err:#}"
+            );
+            assert!(
+                err.to_string().contains(expected_msg),
+                "unexpected error message: {err:#}"
+            );
+            let output = String::from_utf8(writer).unwrap();
+            assert!(!output.contains("sk-line1"));
+            assert!(!output.contains("sk-line2"));
+        }
     }
 }
