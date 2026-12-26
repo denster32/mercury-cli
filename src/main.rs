@@ -3597,6 +3597,7 @@ async fn run_fill_watch(
                     error: None,
                     usage: mercury::provider::Usage::default(),
                     wall_ms: 0,
+                    undo_saved: false,
                 };
                 state.record_report(&triggered, &report);
                 cycles += 1;
