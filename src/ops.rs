@@ -177,6 +177,8 @@ pub enum FileTask {
         no_instructions: bool,
         #[serde(default)]
         skip_safety_guards: bool,
+        /// See [`EditRequest::patch`].
+        patch: bool,
     },
     Fill {
         #[serde(default)]
@@ -617,6 +619,7 @@ fn build_file_request_with_overrides<'a>(
             system,
             no_instructions,
             skip_safety_guards,
+            patch,
         } => {
             let range = tasks::resolve_edit_range_for_path(
                 Some(&job.path),
@@ -639,6 +642,7 @@ fn build_file_request_with_overrides<'a>(
                 temperature,
                 max_tokens,
                 skip_safety_guards: *skip_safety_guards || opts.skip_safety_guards,
+                patch: *patch,
             }))
         }
         FileTask::Fill {
@@ -2112,7 +2116,7 @@ where
                 let target = &targets[idx];
                 let instruction = build_repair_instruction(target.task, &verify_report);
                 let candidate = target.report.new_content.as_deref().unwrap_or_default();
-                let (scope, system, no_instructions, task_skip_guards) = match target.task {
+                let (scope, system, no_instructions, task_skip_guards, patch) = match target.task {
                     FileTask::Edit {
                         lines,
                         regex,
@@ -2120,18 +2124,20 @@ where
                         system,
                         no_instructions,
                         skip_safety_guards,
+                        patch,
                         ..
                     } => (
                         Some((lines.as_deref(), regex.as_deref(), symbol.as_deref())),
                         system.as_deref(),
                         *no_instructions,
                         *skip_safety_guards,
+                        *patch,
                     ),
                     FileTask::Fill {
                         system,
                         no_instructions,
                         ..
-                    } => (None, system.as_deref(), *no_instructions, false),
+                    } => (None, system.as_deref(), *no_instructions, false, false),
                 };
                 let instructions = (!no_instructions)
                     .then_some(target.opts.instructions.as_deref())
@@ -2163,6 +2169,7 @@ where
                         temperature: target.temperature,
                         max_tokens: target.max_tokens,
                         skip_safety_guards: task_skip_guards || target.opts.skip_safety_guards,
+                        patch,
                     };
                     let _permit = sem.acquire().await.expect("semaphore open");
                     if let Some(sig) = shutdown_signal(shutdown.as_ref()) {
@@ -5180,6 +5187,7 @@ mod tests {
                     system: None,
                     no_instructions: false,
                     skip_safety_guards: false,
+                    patch: false,
                 },
             },
             FileJob {
@@ -5192,6 +5200,7 @@ mod tests {
                     system: None,
                     no_instructions: false,
                     skip_safety_guards: false,
+                    patch: false,
                 },
             },
         ];
@@ -5336,6 +5345,7 @@ mod tests {
                     system: None,
                     no_instructions: false,
                     skip_safety_guards: false,
+                    patch: false,
                 },
             });
         }
@@ -5376,6 +5386,7 @@ mod tests {
                     system: None,
                     no_instructions: false,
                     skip_safety_guards: false,
+                    patch: false,
                 },
             });
         }
@@ -5474,6 +5485,7 @@ mod tests {
                     system: None,
                     no_instructions: false,
                     skip_safety_guards: false,
+                    patch: false,
                 },
             });
         }
@@ -5519,6 +5531,7 @@ mod tests {
                         system: None,
                         no_instructions: false,
                         skip_safety_guards: false,
+                        patch: false,
                     },
                 });
             }
@@ -5581,6 +5594,7 @@ mod tests {
                 system: None,
                 no_instructions: false,
                 skip_safety_guards: false,
+                patch: false,
             },
         };
         let opts = RunOptions {
@@ -6341,6 +6355,7 @@ mod tests {
                 system: Some("custom system".into()),
                 no_instructions: false,
                 skip_safety_guards: false,
+                patch: false,
             },
         };
         match build_file_request(&job, original, &base_opts).unwrap() {
@@ -6370,6 +6385,7 @@ mod tests {
                 system: None,
                 no_instructions: true,
                 skip_safety_guards: true,
+                patch: false,
             },
         };
         match build_file_request(&job_suppressed, original, &base_opts).unwrap() {
@@ -6465,6 +6481,7 @@ mod tests {
                 system: None,
                 no_instructions: false,
                 skip_safety_guards: false,
+                patch: false,
             },
         };
         assert!(build_file_request(&bad_lines, original, &opts).is_err());
@@ -6480,6 +6497,7 @@ mod tests {
                 system: None,
                 no_instructions: false,
                 skip_safety_guards: false,
+                patch: false,
             },
         };
         assert!(build_file_request(&conflicting, original, &opts).is_err());
@@ -6985,6 +7003,7 @@ mod order_tests {
                 system: None,
                 no_instructions: false,
                 skip_safety_guards: false,
+                patch: false,
             },
         };
         let opts = RunOptions {
@@ -7482,6 +7501,7 @@ fn demo() {
                     system: None,
                     no_instructions: false,
                     skip_safety_guards: false,
+                    patch: false,
                 },
             },
             FileJob {
@@ -7797,6 +7817,7 @@ fn demo() {
                     system: None,
                     no_instructions: false,
                     skip_safety_guards: false,
+                    patch: false,
                 },
             },
             FileJob {
@@ -7809,6 +7830,7 @@ fn demo() {
                     system: None,
                     no_instructions: false,
                     skip_safety_guards: false,
+                    patch: false,
                 },
             },
         ];
@@ -7974,6 +7996,7 @@ fn demo() {
                     system: None,
                     no_instructions: false,
                     skip_safety_guards: false,
+                    patch: false,
                 },
             }],
             &RunOptions {
@@ -8030,6 +8053,7 @@ fn demo() {
                     system: None,
                     no_instructions: false,
                     skip_safety_guards: false,
+                    patch: false,
                 },
             }],
             &RunOptions {

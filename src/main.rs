@@ -263,6 +263,9 @@ enum Command {
         /// Bypass post-merge edit safety guards (placeholder markers, truncation, dropped imports).
         #[arg(long)]
         no_edit_guards: bool,
+        /// Have the model return only the changed lines instead of the whole file. Cheaper and faster on long files; automatic above roughly 110 KB.
+        #[arg(long, conflicts_with_all = ["lines", "regex", "symbol"])]
+        patch: bool,
         #[command(flatten)]
         apply: ApplyArgs,
     },
@@ -2434,6 +2437,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             no_instructions,
             max_tokens,
             no_edit_guards,
+            patch,
             apply,
         } => {
             let stdin_target = has_stdin_target(&files);
@@ -2476,7 +2480,12 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     ));
                 }
             };
-            tasks::validate_edit_selectors(lines.as_deref(), regex.as_deref(), symbol.as_deref())?;
+            tasks::validate_edit_selectors(
+                lines.as_deref(),
+                regex.as_deref(),
+                symbol.as_deref(),
+                patch,
+            )?;
             let task = FileTask::Edit {
                 instruction,
                 lines: lines.clone(),
@@ -2485,6 +2494,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 system,
                 no_instructions,
                 skip_safety_guards: no_edit_guards,
+                patch,
             };
             let ctx_files = ops::read_context_with_options(
                 &context,
@@ -5667,6 +5677,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            patch: false,
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
@@ -5780,6 +5791,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            patch: false,
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
@@ -5819,6 +5831,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            patch: false,
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
@@ -6880,6 +6893,7 @@ mod tests {
                 no_instructions: false,
                 max_tokens: None,
                 no_edit_guards: false,
+                patch: false,
                 apply: dummy_apply(),
             };
             for is_tty in [true, false] {
@@ -7199,6 +7213,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            patch: false,
             apply: confirm_apply.clone(),
         };
         let fill_cmd = Command::Fill {
@@ -7277,6 +7292,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            patch: false,
             apply: confirm_apply.clone(),
         };
         for tty in [false, true] {
@@ -7313,6 +7329,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            patch: false,
             apply: confirm_apply.clone(),
         };
         let fill_stdin_target = Command::Fill {
@@ -7547,6 +7564,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            patch: false,
             apply: ApplyArgs {
                 write,
                 confirm: false,
@@ -7978,6 +7996,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            patch: false,
             apply: confirm_apply,
         };
         assert_eq!(
@@ -8008,6 +8027,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            patch: false,
             apply: dummy_apply(),
         };
         assert_eq!(

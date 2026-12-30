@@ -70,6 +70,7 @@ mercury edit a.ts b.ts c.ts -i "convert callbacks to async/await" --write
 mercury edit src/*.rs -i "switch to tracing" --confirm --verify "cargo check"  # review each diff and prompt [y/N/a/q] before writing (TTY only; conflicts with --write, --json, and --watch)
 mercury edit "src/**/*.rs" -i "replace log::info! with tracing::info!" --write   # native .gitignore-aware glob & directory expansion (add --include-ignored for ignored/hidden files)
 mercury edit big.py --lines 120:180 -i "add type hints"            # rewrite only a line range
+mercury edit src/big.rs --patch -i "rename the flag everywhere"      # model returns only the changed lines, not the whole file: far fewer output tokens on long files
 mercury edit src/*.rs --symbol parse_config -i "return Result"     # target a symbol block across files
 mercury edit src/*.rs --regex "struct Config\s*\{[^}]*\}" -i "..." # target a unique regex match
 mercury edit src/*.rs -i "..." --max-tokens 1024 --verify "cargo test -q"  # auto-rollback on failure (--verify-timeout SECS, default 600; --verify-retries N, 0-5 bounded repair loop; --no-edit-guards for intentional large deletions; --require-clean-git refuses dirty git targets; --auto-commit / --no-auto-commit / --commit-message MSG commit only written files after verified writes; --no-undo skips undo snapshots)

@@ -637,6 +637,98 @@ fn edit_and_fill_keep_markdown_after_plain_code_blocks() {
     );
 }
 
+/// A file with `n` numbered lines and the answer that changes line 7 of it.
+fn patch_fixture(dir: &Path, n: usize) -> (String, String, String) {
+    let old: String = (0..n).map(|i| format!("let v{i} = {i};\n")).collect();
+    std::fs::write(dir.join("a.rs"), &old).unwrap();
+    let new = old.replace("let v7 = 7;\n", "let v7 = 70;\n");
+    let answer = "<<<<<<< SEARCH\nlet v7 = 7;\n=======\nlet v7 = 70;\n>>>>>>> REPLACE".to_string();
+    (old, new, answer)
+}
+
+#[test]
+fn edit_patch_applies_search_replace_blocks_and_retries_a_bad_one_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, new, answer) = patch_fixture(dir.path(), 50);
+    let stub = Stub::start(move |_, n| {
+        let bad = answer.replace("let v7 = 7;", "let v7 = 8;");
+        (200, reply(if n == 1 { &bad } else { &answer }))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "edit",
+            "a.rs",
+            "-i",
+            "make v7 70",
+            "--patch",
+            "--write",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.rs")).unwrap(),
+        new
+    );
+    let reqs = stub.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2);
+    assert!(user_prompt(&reqs[0]).contains("<<<<<<< SEARCH"));
+    assert!(!user_prompt(&reqs[0]).contains("Return the entire updated file"));
+    let retry = reqs[1]["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(retry.contains("block 1 are not in the file"), "{retry}");
+    // Both calls are paid for, so both are counted.
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        v["usage"]["prompt_tokens"],
+        2 * reply("x")["usage"]["prompt_tokens"].as_i64().unwrap()
+    );
+}
+
+#[test]
+fn edit_patch_leaves_the_file_alone_when_blocks_never_fit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, ..) = patch_fixture(dir.path(), 50);
+    let stub = Stub::start(|_, _| (200, reply("let v7 = 70;")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["edit", "a.rs", "-i", "x", "--patch", "--write"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("no SEARCH/REPLACE blocks"));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.rs")).unwrap(),
+        old
+    );
+    assert_eq!(stub.requests.lock().unwrap().len(), 2);
+    mercury(dir.path(), &cfg)
+        .args(["edit", "a.rs", "-i", "x", "--patch", "--lines", "1:2"])
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn edit_patches_files_too_long_to_rewrite_in_one_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, new, answer) = patch_fixture(dir.path(), 7000);
+    assert!(old.len() > 112_000);
+    let stub = Stub::start(move |_, _| (200, reply(&answer)));
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["edit", "a.rs", "-i", "make v7 70", "--write"])
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.rs")).unwrap(),
+        new
+    );
+    assert_eq!(stub.last()["max_tokens"], 8192);
+}
+
 #[test]
 fn edit_refuses_to_leave_a_markdown_code_block_open() {
     let dir = tempfile::tempdir().unwrap();

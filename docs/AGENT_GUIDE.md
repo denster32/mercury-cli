@@ -91,6 +91,7 @@ Useful flags:
 - `--instruction-file PATH` (on `edit`, conflicts with `-i`/`--instruction`; on `fill`, conflicts with `--hint`): read a multi-line edit instruction or fill hint from a UTF-8 file without consuming stdin (compatible with `--confirm` and stdin target mode `-`).
 - `--no-instructions` (on `edit`, `fill`, `gen`, and `batch`): skip persistent `instructions` / `instructions_file` from `.mercury.toml` and global `config.toml` for this call (still honors an explicit `--system` or `--system-file`).
 - `edit --max-tokens N`: cap completion tokens per file (default is sized from the rewritten region).
+- `edit --patch` (`"patch": true` in batch jobs and over MCP): have the model return only the changed lines, as SEARCH/REPLACE blocks, instead of the whole file. Output tokens then follow the size of the change, not of the file. Each block must match exactly one place; a block that does not is sent back once, and then the edit fails without touching the file. Files above roughly 110 KB, which no model can rewrite in one answer, are patched automatically.
 - `--no-edit-guards` (on `edit` and `batch`): bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions.
 - `batch --failed-out PATH`: atomically write the original trimmed JSONL lines for failed, skipped, or `--verify`-reverted jobs in input order for direct replay (`mercury batch failed.jsonl`), or write an empty file when all jobs succeed. `PATH` is validated pre-flight (including under `--dry-run`, exiting with code `2` on invalid targets without modifying disk; writes are skipped in `--dry-run`). If writing `PATH` fails after batch execution, all batch results and verification status are still emitted while exiting with code `1` (under `--json`, the single report sets `ok: false` and includes an additive top-level `error` field).
 - `batch --fail-fast`: stop dispatching new queued jobs after the first failure or truncation (already in-flight jobs finish cleanly; unstarted jobs emit `{"id": ..., "ok": false, "error": "skipped due to --fail-fast"}`).
@@ -226,6 +227,7 @@ Apply one instruction to one or more files in parallel.
 | `lines` | `string` | — | Rewrite only `START:END` (1-based, inclusive) of a single file. |
 | `symbol` | `string` | — | Rewrite only this function, class or type. |
 | `regex` | `string` | — | Rewrite only the lines around this unique match. |
+| `patch` | `boolean` | `false` | Have the model return only the changed lines instead of the whole file. Cheaper and faster on long files; automatic above roughly 110 KB. |
 | `skip_safety_guards` | `boolean` | `false` | Allow large deletions, removed imports and placeholder comments. |
 
 #### `mercury_fill`
@@ -276,7 +278,7 @@ Undo the last mercury write in this workspace: restore overwritten files and rem
 - Be explicit about names, signatures and the exact transformation. "Rename `fetch_user` to `get_user`, including call sites and doc comments" beats "clean up naming".
 - Say what must not change. "Do not change public signatures."
 - Pass type definitions or interfaces as read-only context with `-c` (files, directories, or glob patterns).
-- For large files, target a region with `--lines`, `--regex`, or `--symbol` instead of rewriting the whole file. It's faster, cheaper, and nothing outside the region can be clobbered. `--regex` and `--symbol` also work across multiple files and fail before calling the model if a target is missing or ambiguous.
+- For large files, target a region with `--lines`, `--regex`, or `--symbol` instead of rewriting the whole file, or use `--patch` when the change is spread out. It's faster, cheaper, and nothing outside the region can be clobbered. `--regex` and `--symbol` also work across multiple files and fail before calling the model if a target is missing or ambiguous.
 - One instruction per call. Split unrelated changes into a batch.
 
 ## Exit codes
