@@ -77,6 +77,8 @@ enum RawJob {
         id: Option<Value>,
         prompt: String,
         #[serde(default)]
+        file: Option<PathBuf>,
+        #[serde(default)]
         system: Option<String>,
         #[serde(default)]
         no_instructions: bool,
@@ -127,6 +129,7 @@ pub(crate) const GEN_JOB_KEYS: &[&str] = &[
     "op",
     "id",
     "prompt",
+    "file",
     "system",
     "no_instructions",
     "code",
@@ -419,6 +422,7 @@ async fn parse_job_value(
         RawJob::Gen {
             id,
             prompt,
+            file,
             system,
             no_instructions,
             code,
@@ -453,6 +457,33 @@ async fn parse_job_value(
                 },
             )
             .map_err(|e| UsageError::new(format!("{label}: {e:#}")))?;
+            if let Some(path) = file {
+                ops::validate_output_path(&path)
+                    .map_err(|e| UsageError::new(format!("{label}: {e:#}")))?;
+                return Ok(Job::File {
+                    id: id.unwrap_or_else(default_id),
+                    job: FileJob {
+                        path,
+                        task: FileTask::Gen {
+                            prompt,
+                            code,
+                            schema,
+                            system,
+                            no_instructions,
+                        },
+                    },
+                    context,
+                    include_ignored,
+                    allow_urls,
+                    max_tokens: overrides.max_tokens,
+                    temperature: overrides.temperature,
+                    profile: overrides.profile,
+                    provider: overrides.provider,
+                    model: overrides.model,
+                    max_cost: overrides.max_cost,
+                    raw_line,
+                });
+            }
             Job::Gen {
                 id: id.unwrap_or_else(default_id),
                 req: GenRequest {
@@ -2013,6 +2044,7 @@ mod tests {
             (
                 "gen",
                 RawJob::Gen {
+                    file: None,
                     id: Some(json!("g1")),
                     prompt: "hi".into(),
                     system: Some("sys".into()),

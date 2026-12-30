@@ -29569,3 +29569,158 @@ fn write_commands_emit_single_stderr_undo_hint_unless_quiet_or_json() {
         .clone();
     assert!(!String::from_utf8(gen_json.stderr).unwrap().contains(hint));
 }
+
+/// Model answers for a batch that edits one file and writes two new ones.
+fn new_files_stub() -> Stub {
+    Stub::start(|req, _| {
+        let prompt = user_prompt(req);
+        let answer = if prompt.contains("unit tests") {
+            "Here you go:\n```rust\n#[test]\nfn works() {}\n```\nEnjoy!"
+        } else if prompt.contains("a guide") {
+            "# Guide\n\n```sh\nrun\n```\n\nDone."
+        } else {
+            "```rust\nfn new() {}\n```"
+        };
+        (200, reply(answer))
+    })
+}
+
+const NEW_FILES_JOBS: &str = concat!(
+    r#"{"op":"edit","file":"a.rs","instruction":"rename"}"#,
+    "\n",
+    r#"{"op":"gen","file":"tests/a.rs","prompt":"unit tests"}"#,
+    "\n",
+    r#"{"op":"gen","file":"GUIDE.md","prompt":"a guide"}"#,
+    "\n",
+);
+
+#[test]
+fn batch_gen_writes_new_files_that_verify_and_undo_cover() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn old() {}\n").unwrap();
+    let stub = new_files_stub();
+    let cfg = stub_config(dir.path(), &stub.url);
+    let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).ok();
+    let run = |args: &[&str], code: i32| -> Value {
+        let out = mercury(dir.path(), &cfg)
+            .env("XDG_STATE_HOME", state.path())
+            .args(["--json", "batch"])
+            .args(args)
+            .write_stdin(NEW_FILES_JOBS)
+            .assert()
+            .code(code);
+        serde_json::from_slice(&out.get_output().stdout).unwrap()
+    };
+
+    // A preview shows the new file and leaves the disk alone.
+    let v = run(&[], 0);
+    assert_eq!(v["results"][1]["created"], true);
+    assert!(v["results"][1]["diff"]
+        .as_str()
+        .unwrap()
+        .contains("+fn works() {}"));
+    assert_eq!(read("tests/a.rs"), None);
+
+    // A failed check removes what was created and restores what was edited.
+    let v = run(&["--verify", "exit 1"], 3);
+    assert_eq!(v["results"][1]["reverted"], true);
+    assert_eq!(read("tests/a.rs"), None);
+    assert_eq!(read("GUIDE.md"), None);
+    assert_eq!(read("a.rs").unwrap(), "fn old() {}\n");
+
+    let v = run(&["--verify", "exit 0"], 0);
+    assert_eq!(v["results"][1]["written"], true);
+    assert_eq!(read("a.rs").unwrap(), "fn new() {}\n");
+    // Source files get the code alone, Markdown the whole answer.
+    assert_eq!(read("tests/a.rs").unwrap(), "#[test]\nfn works() {}\n");
+    assert_eq!(
+        read("GUIDE.md").unwrap(),
+        "# Guide\n\n```sh\nrun\n```\n\nDone.\n"
+    );
+
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state.path())
+        .arg("undo")
+        .assert()
+        .success();
+    assert_eq!(read("tests/a.rs"), None);
+    assert_eq!(read("GUIDE.md"), None);
+    assert_eq!(read("a.rs").unwrap(), "fn old() {}\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn keep_passing_removes_only_the_new_file_that_fails() {
+    // The first check names the file, the second leaves mercury to bisect.
+    for check in [
+        "! grep -n works a.rs tests/a.rs",
+        "! grep -q works tests/a.rs",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "fn old() {}\n").unwrap();
+        let stub = new_files_stub();
+        let cfg = stub_config(dir.path(), &stub.url);
+        mercury(dir.path(), &cfg)
+            .args(["batch", "--keep-passing", "--verify", check])
+            .write_stdin(NEW_FILES_JOBS)
+            .assert()
+            .code(4);
+        assert!(!dir.path().join("tests/a.rs").exists());
+        assert!(dir.path().join("GUIDE.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.rs")).unwrap(),
+            "fn new() {}\n"
+        );
+    }
+}
+
+#[test]
+fn batch_gen_does_not_write_over_a_file_that_appeared_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("new.rs");
+    let theirs = target.clone();
+    let stub = Stub::start(move |_, _| {
+        std::fs::write(&theirs, "fn theirs() {}\n").unwrap();
+        (200, reply("```rust\nfn mine() {}\n```"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let out = mercury(dir.path(), &cfg)
+        .args(["--json", "batch", "--write"])
+        .write_stdin(r#"{"op":"gen","file":"new.rs","prompt":"x"}"#)
+        .assert()
+        .code(1);
+    let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(v["results"][0]["error_code"], "file_changed");
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "fn theirs() {}\n"
+    );
+}
+
+#[test]
+fn mcp_batch_reports_a_new_file_without_repeating_it() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn old() {}\n").unwrap();
+    let stub = new_files_stub();
+    let cfg = stub_config(dir.path(), &stub.url);
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "mercury_batch",
+        "arguments": {"write": true, "jobs": [
+            {"op": "edit", "file": "a.rs", "instruction": "rename"},
+            {"op": "gen", "file": "tests/a.rs", "prompt": "unit tests"}
+        ]}
+    }});
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(format!("{call}\n"))
+        .assert()
+        .success();
+    let resp: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    let results = &resp["result"]["structuredContent"]["results"];
+    assert!(results[0]["diff"].is_string(), "{results}");
+    assert_eq!(results[1]["created"], true);
+    assert_eq!(results[1]["added"], 2);
+    assert!(results[1].get("diff").is_none());
+    assert!(dir.path().join("tests/a.rs").exists());
+}

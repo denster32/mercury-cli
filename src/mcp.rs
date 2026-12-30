@@ -353,7 +353,9 @@ impl WorkspaceLocks {
     }
 }
 
-/// How much of each change a tool result carries back to the calling agent.
+/// How much of each change a tool result carries back to the calling agent. A
+/// file that did not exist before always gets line counts once it is written:
+/// repeating it would cost the caller what writing it by hand would have.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum DiffDetail {
@@ -365,14 +367,15 @@ enum DiffDetail {
 impl DiffDetail {
     /// Replace each entry's `diff` with line counts when only `stat` was asked for.
     fn apply(self, report: &mut Value) {
-        if self == Self::Full {
-            return;
-        }
         for list in ["files", "results"] {
             let Some(entries) = report.get_mut(list).and_then(Value::as_array_mut) else {
                 continue;
             };
             for entry in entries.iter_mut().filter_map(Value::as_object_mut) {
+                let is = |key: &str| entry.get(key) == Some(&Value::Bool(true));
+                if self == Self::Full && !(is("created") && is("written")) {
+                    continue;
+                }
                 if let Some(Value::String(diff)) = entry.remove("diff") {
                     let (added, removed) = tasks::diff_stats(&diff);
                     entry.insert("added".into(), added.into());
@@ -1089,6 +1092,7 @@ async fn run_file_tool(
     let (command_kind, commit_detail) = match &task {
         FileTask::Edit { instruction, .. } => ("edit", Some(instruction.clone())),
         FileTask::Fill { hint, .. } => ("fill", hint.clone()),
+        FileTask::Gen { prompt, .. } => ("gen", Some(prompt.clone())),
     };
     let jobs: Vec<FileJob> = files
         .into_iter()

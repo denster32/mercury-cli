@@ -311,6 +311,7 @@ mod tests {
                 changed: written,
                 written,
                 reverted,
+                created: false,
                 diff: String::new(),
                 error: (!ok).then(|| "invalid marker".to_string()),
                 error_info: None,

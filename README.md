@@ -115,7 +115,7 @@ mercury batch jobs.jsonl --verify "cargo check"
 ```jsonl
 {"op": "edit", "file": "src/a.rs", "instruction": "rename Foo to Bar"}
 {"op": "fill", "file": "src/d.rs", "hint": "implement Display"}
-{"op": "gen", "prompt": "a regex for semver", "code": true}
+{"op": "gen", "file": "tests/d.rs", "prompt": "unit tests for Display", "context": ["src/d.rs"]}
 ```
 
 There is more: `mercury chat`, `bench`, `logs`, `models`, `config`, a response cache and shell completions. Every command and flag is in [docs/CLI.md](docs/CLI.md), the details are in [docs/REFERENCE.md](docs/REFERENCE.md), and `mercury <command> --help` shows the ones that apply.

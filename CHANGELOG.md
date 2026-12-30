@@ -33,6 +33,7 @@ Notable changes to mercury. The format follows [Keep a Changelog](https://keepac
 **Batch**
 
 - `--fail-fast`, and `--failed-out FILE` to save the jobs that need another run.
+- A `gen` job with a `file` writes the answer there, under the same check, rollback and undo as an edit. An agent can have new files written without reading them back.
 - Jobs can set their own provider, model, profile, cost limit, system text and region.
 
 **MCP server**

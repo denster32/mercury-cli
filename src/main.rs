@@ -3509,6 +3509,7 @@ async fn run_file_jobs(
     let commit_detail = jobs.first().and_then(|j| match &j.task {
         FileTask::Edit { instruction, .. } => Some(instruction.clone()),
         FileTask::Fill { hint, .. } => hint.clone(),
+        FileTask::Gen { prompt, .. } => Some(prompt.clone()),
     });
     let record_undo = !apply.no_undo && ctx.cfg.undo;
     let verify = apply.into_verify_options();
@@ -3620,6 +3621,7 @@ async fn run_fill_watch(
     let commit_detail = match &task {
         FileTask::Edit { instruction, .. } => Some(instruction.clone()),
         FileTask::Fill { hint, .. } => hint.clone(),
+        FileTask::Gen { prompt, .. } => Some(prompt.clone()),
     };
     let record_undo = !apply.no_undo && ctx.cfg.undo;
     let verify = apply.into_verify_options();

@@ -32,7 +32,7 @@ git diff | mercury gen "write a commit message for this diff"
 mercury undo     # take back the last write
 ```
 
-Batch lines: `{"op":"edit","file":"a.rs","instruction":"..."}`, `{"op":"fill","file":"b.rs","hint":"..."}`, `{"op":"gen","prompt":"..."}`.
+Batch lines: `{"op":"edit","file":"a.rs","instruction":"..."}`, `{"op":"fill","file":"b.rs","hint":"..."}`, `{"op":"gen","file":"new_test.rs","prompt":"...","context":["c.rs"]}` (writes a new file; without `file` the text comes back).
 
 - Without `--write` or `--verify` you only get a diff.
 - `-c PATH` adds read-only context (file, directory or glob). `--json` gives a parseable report. `--max-cost USD` caps a run.

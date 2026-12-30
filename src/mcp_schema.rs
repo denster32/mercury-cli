@@ -141,6 +141,7 @@ pub(crate) fn tool_list() -> Value {
         "changed": {"type": "boolean"},
         "written": {"type": "boolean"},
         "reverted": {"type": "boolean"},
+        "created": {"type": "boolean"},
         "diff": {"type": "string"},
         "added": {"type": "integer"},
         "removed": {"type": "integer"},
@@ -257,7 +258,7 @@ pub(crate) fn tool_list() -> Value {
             &json!({
                 "op": {"type": "string", "enum": ["edit", "fill", "gen"]},
                 "id": {"description": "Echoed in the result (default: job index)."},
-                "file": {"type": "string", "description": "edit, fill: one file."},
+                "file": {"type": "string", "description": "edit, fill: one file. gen: write the answer here instead of returning it."},
                 "instruction": {"type": "string", "description": "edit: the change to make."},
                 "prompt": {"type": "string", "description": "gen: the prompt."}
             }),
@@ -320,7 +321,7 @@ pub(crate) fn tool_list() -> Value {
         },
         {
             "name": "mercury_batch",
-            "description": "Run many different edit, fill and gen jobs at once, with one verify for all of them. Each job is an object like {\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"...\"}, {\"op\":\"fill\",\"file\":\"b.rs\"} or {\"op\":\"gen\",\"prompt\":\"...\"}. Job fields override the batch's.",
+            "description": "Run many different edit, fill and gen jobs at once, with one verify for all of them. Each job is an object like {\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"...\"}, {\"op\":\"fill\",\"file\":\"b.rs\"} or {\"op\":\"gen\",\"file\":\"c.rs\",\"prompt\":\"...\"}. Job fields override the batch's.",
             "annotations": annotations(false, false, true),
             "inputSchema": object(
                 &[
@@ -375,6 +376,6 @@ mod tests {
             seen_by_agent < 13_000,
             "tool names, descriptions and inputs take {seen_by_agent} bytes of every agent session"
         );
-        assert!(tools.to_string().len() < 19_000);
+        assert!(tools.to_string().len() < 20_000);
     }
 }
