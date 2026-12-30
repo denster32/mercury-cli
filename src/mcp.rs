@@ -484,6 +484,8 @@ struct GenerateArgs {
 #[derive(Debug, Deserialize, Serialize)]
 struct BatchArgs {
     jobs: Vec<Value>,
+    #[serde(default, alias = "context")]
+    context_files: Vec<PathBuf>,
     #[serde(flatten)]
     overrides: ExecOverrides,
     #[serde(flatten)]
@@ -600,6 +602,8 @@ impl ToolArgs for GenerateArgs {
 impl ToolArgs for BatchArgs {
     const OWN_KEYS: &'static [&'static str] = &[
         "jobs",
+        "context",
+        "context_files",
         "no_instructions",
         "skip_safety_guards",
         "fail_fast",
@@ -610,6 +614,7 @@ impl ToolArgs for BatchArgs {
         "dry_run",
         "diff",
     ];
+    const ALIAS_PAIRS: &'static [(&'static str, &'static str)] = &[("context_files", "context")];
     const HAS_VERIFY: bool = true;
 }
 
@@ -1388,6 +1393,12 @@ async fn call_tool(
             let jobs = batch::parse_values(parsed.jobs)
                 .await
                 .map_err(classify_mcp_error)?;
+            let context = ops::read_context_with_options(
+                &parsed.context_files,
+                ops::ContextOptions::default(),
+            )
+            .await
+            .map_err(classify_mcp_error)?;
             let target_paths: Vec<PathBuf> = if write && !dry_run {
                 jobs.iter()
                     .filter_map(|j| match j {
@@ -1409,6 +1420,7 @@ async fn call_tool(
                     .map_err(McpError::ToolExecution)?;
             }
             let mut opts = base.with_overrides(&parsed.overrides, Some(&parsed.verify));
+            opts.context = context;
             opts.dry_run = dry_run;
             opts.commit_gate =
                 Some(locks.commit_gate(parsed.verify.verify.is_some() || auto_commit));
@@ -2706,6 +2718,7 @@ mod tests {
             tools,
             "mercury_batch",
             &BatchArgs {
+                context_files: vec![],
                 jobs: vec![json!({"op": "gen", "prompt": "hi"})],
                 overrides,
                 verify,

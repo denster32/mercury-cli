@@ -89,6 +89,8 @@ One JSON object per line. `op` is `edit`, `fill` or `gen`. `id` is optional and 
 
 A `gen` job with a `file` creates that file, or replaces it, under the same rules as an edit: a diff until `--write` or `--verify`, removed again when the check fails, and undone by `mercury undo`. New files report `created: true`. In anything but Markdown, only the code of the answer is kept.
 
+`--context` on the batch gives every job the same reference files, on top of its own.
+
 Two jobs that change the same file are refused, since one would undo the other. `--fail-fast` starts no new jobs after the first failure. `--failed-out PATH` saves the lines that failed, were skipped or were reverted, ready for `mercury batch PATH`; the file is empty when everything worked. Results are one JSON object per line, or a single object with `--json`.
 
 ## Configuration
@@ -202,7 +204,7 @@ diffusion = true
 
 `--json` works on every command except `chat`, `completions`, `gen --stream` and `mcp`. Reports go to stdout, everything else to stderr.
 
-`edit` and `fill` print one object with `ok`, `files`, `usage` and, when they apply, `verify` and `commit`. Each file has `path`, `ok`, `changed`, `written`, `reverted`, `diff` and, on failure, `error` with the fields below. `usage` holds the tokens and `cost_usd`. `verify` holds `command`, `passed`, `output_tail`, and the retry and keep-passing details. `gen` prints `ok`, `output`, `truncated` and `meta`.
+`edit` and `fill` print one object with `ok`, `files`, `usage` and, when they apply, `verify` and `commit`. Each file has `path`, `ok`, `changed`, `written`, `reverted`, `diff` and, on failure, `error` with the fields below. `usage` holds the tokens and `cost_usd`. `verify` holds `command`, `passed`, `output_tail`, and the retry and keep-passing details. `batch` prints `ok`, `results` and `usage`. `gen` prints `ok`, `output`, `truncated` and `meta`.
 
 ## Exit codes
 
@@ -272,7 +274,7 @@ Results carry the same report twice, as `structuredContent` and as compact JSON 
 
 | Parameter | Type | Default | Tools | Description |
 |---|---|---|---|---|
-| `context` | `string[]` | `[]` | all | Read-only reference files, directories or globs. `context_files` still works. In a batch, set it per job. |
+| `context` | `string[]` | `[]` | all | Read-only reference files, directories or globs. `context_files` still works. A batch can set it for all jobs, and each job can add its own. |
 | `include_ignored` | `boolean` | `false` | all | Let directories and globs match gitignored and hidden files. In a batch, set it per job. |
 | `system` | `string` | — | all | Extra system instructions. In a batch, set it per job. |
 | `no_instructions` | `boolean` | `false` | all | Skip the project's configured instructions. |

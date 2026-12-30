@@ -252,6 +252,8 @@ Arguments:
   [FILE]
 
 Options:
+  -c, --context <CONTEXT>
+          Read-only reference file, directory, glob pattern, or HTTP(S) URL for every job (repeatable)
       --no-instructions
           Skip project and global config instructions for all jobs in this batch
       --no-edit-guards

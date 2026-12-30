@@ -29815,3 +29815,52 @@ fn init_mcp_accepts_a_key_saved_with_mercury_keys() {
     assert!(!written.contains("sk-saved"), "{written}");
     assert!(written.contains("MERCURY_KEYS_FILE"), "{written}");
 }
+
+#[test]
+fn batch_shares_context_and_adds_up_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+    std::fs::write(dir.path().join("types.rs"), "struct Shared;\n").unwrap();
+    let stub = Stub::start(|req, _| {
+        assert!(user_prompt(req).contains("struct Shared;"));
+        (200, reply("```\nfn b() {}\n```"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let jobs = [
+        json!({"op": "edit", "file": "a.rs", "instruction": "x"}),
+        json!({"op": "gen", "prompt": "y"}),
+    ];
+
+    let input = jobs.each_ref().map(Value::to_string).join("\n");
+    let out = mercury(dir.path(), &cfg)
+        .args(["--json", "batch", "-c", "types.rs"])
+        .write_stdin(input)
+        .assert()
+        .success();
+    let cli: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "mercury_batch", "arguments": {"jobs": jobs, "context": ["types.rs"]}
+    }});
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(format!("{call}\n"))
+        .assert()
+        .success();
+    let mcp: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+
+    for report in [&cli, &mcp["result"]["structuredContent"]] {
+        assert_eq!(report["ok"], true, "{report}");
+        let each = |i: usize| {
+            report["results"][i]["meta"]["usage"]["completion_tokens"]
+                .as_u64()
+                .unwrap()
+        };
+        assert!(each(0) > 0);
+        assert_eq!(
+            report["usage"]["completion_tokens"],
+            each(0) + each(1),
+            "{report}"
+        );
+    }
+}
