@@ -60,12 +60,21 @@ fn read_utf8_if_text(path: &Path) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
-fn scan_watched_paths(roots: &[PathBuf], include_ignored: bool) -> HashMap<PathBuf, FileStamp> {
-    scan_watched_paths_with(roots, include_ignored, ops::normalize_target_path)
+enum WatchTarget {
+    File(PathBuf),
+    Dir(PathBuf),
+    Glob { root: PathBuf, plan: ops::GlobPlan },
+}
+
+fn scan_watched_paths(
+    targets: &[WatchTarget],
+    include_ignored: bool,
+) -> HashMap<PathBuf, FileStamp> {
+    scan_watched_paths_with(targets, include_ignored, ops::normalize_target_path)
 }
 
 fn scan_watched_paths_with<F>(
-    roots: &[PathBuf],
+    targets: &[WatchTarget],
     include_ignored: bool,
     mut canonicalize_root: F,
 ) -> HashMap<PathBuf, FileStamp>
@@ -74,64 +83,96 @@ where
 {
     let mut out = HashMap::new();
     let mut seen_canon = HashSet::new();
-    for root in roots {
-        if root.is_file() {
-            if !root.file_name().is_some_and(is_editor_temp_name) {
-                if let Some(stamp) = file_stamp(root) {
-                    if seen_canon.insert(canonicalize_root(root)) {
-                        out.insert(root.to_path_buf(), stamp);
+    for target in targets {
+        match target {
+            WatchTarget::File(path) => {
+                if path.is_file() && !path.file_name().is_some_and(is_editor_temp_name) {
+                    if let Some(stamp) = file_stamp(path) {
+                        if seen_canon.insert(canonicalize_root(path)) {
+                            out.insert(path.to_path_buf(), stamp);
+                        }
                     }
                 }
             }
-            continue;
-        }
-        if !root.is_dir() {
-            continue;
-        }
-        let canon_root = canonicalize_root(root);
-        let mut builder = ignore::WalkBuilder::new(root);
-        builder
-            .hidden(!include_ignored)
-            .follow_links(false)
-            .parents(!include_ignored)
-            .ignore(false)
-            .git_ignore(!include_ignored)
-            .git_global(!include_ignored)
-            .git_exclude(!include_ignored)
-            .require_git(false)
-            .filter_entry(|e| {
-                e.depth() == 0
-                    || !e.file_type().is_some_and(|ft| ft.is_dir())
-                    || !ops::is_skipped_dir(e.file_name())
-            });
-        for entry in builder.build().flatten() {
-            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-                continue;
+            WatchTarget::Dir(root) => {
+                scan_dir_target(
+                    root,
+                    None,
+                    include_ignored,
+                    include_ignored,
+                    &mut canonicalize_root,
+                    &mut seen_canon,
+                    &mut out,
+                );
             }
-            if is_editor_temp_name(entry.file_name()) {
-                continue;
-            }
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            let Some(stamp) = file_stamp_from_meta(&meta) else {
-                continue;
-            };
-            let path = entry.path();
-            let canon = match path.strip_prefix(root) {
-                Ok(rel) => canon_root.join(rel),
-                Err(_) => canonicalize_root(path),
-            };
-            if seen_canon.insert(canon) {
-                out.insert(path.to_path_buf(), stamp);
+            WatchTarget::Glob { root, plan } => {
+                let allow_hidden = plan.allow_hidden() || include_ignored;
+                scan_dir_target(
+                    root,
+                    Some(plan),
+                    allow_hidden,
+                    include_ignored,
+                    &mut canonicalize_root,
+                    &mut seen_canon,
+                    &mut out,
+                );
             }
         }
     }
     out
 }
 
+fn scan_dir_target<F>(
+    root: &Path,
+    plan: Option<&ops::GlobPlan>,
+    allow_hidden: bool,
+    include_ignored: bool,
+    canonicalize_root: &mut F,
+    seen_canon: &mut HashSet<PathBuf>,
+    out: &mut HashMap<PathBuf, FileStamp>,
+) where
+    F: FnMut(&Path) -> PathBuf,
+{
+    if !root.is_dir() {
+        return;
+    }
+    let canon_root = canonicalize_root(root);
+    let builder = ops::build_context_walker(root, plan, allow_hidden, include_ignored);
+    for entry in builder.build().flatten() {
+        if entry.depth() == 0 {
+            continue;
+        }
+        if ops::match_walk_entry(&entry, root, plan).is_none() {
+            continue;
+        }
+        if is_editor_temp_name(entry.file_name()) {
+            continue;
+        }
+        let stamp = if entry.file_type().is_some_and(|ft| ft.is_symlink()) {
+            file_stamp(entry.path())
+        } else {
+            entry
+                .metadata()
+                .ok()
+                .as_ref()
+                .and_then(file_stamp_from_meta)
+        };
+        let Some(stamp) = stamp else {
+            continue;
+        };
+        let path = entry.path();
+        let canon = match path.strip_prefix(root) {
+            Ok(rel) => canon_root.join(rel),
+            Err(_) => canonicalize_root(path),
+        };
+        if seen_canon.insert(canon) {
+            out.insert(path.to_path_buf(), stamp);
+        }
+    }
+}
+
 pub struct WatchState {
-    roots: Vec<PathBuf>,
+    targets: Vec<WatchTarget>,
     include_ignored: bool,
     marker: String,
     seen: HashMap<PathBuf, FileStamp>,
@@ -141,14 +182,38 @@ pub struct WatchState {
 
 impl WatchState {
     pub fn new(roots: Vec<PathBuf>, include_ignored: bool, marker: String) -> Result<Self> {
-        for root in &roots {
-            if !root.exists() {
+        let mut targets = Vec::with_capacity(roots.len());
+        for root in roots {
+            let meta = std::fs::metadata(&root).ok();
+            if meta.as_ref().is_some_and(|m| m.is_file()) {
+                targets.push(WatchTarget::File(root));
+            } else if meta.as_ref().is_some_and(|m| m.is_dir()) {
+                targets.push(WatchTarget::Dir(root));
+            } else if ops::has_glob_meta(&root.to_string_lossy()) {
+                let (base_dir, _synthesized_dot, rel_glob) = ops::split_glob_path(&root);
+                let plan = ops::GlobPlan::compile_with_dot_wildcards(
+                    &rel_glob,
+                    &root,
+                    include_ignored,
+                    "watch",
+                )?;
+                if !base_dir.exists() {
+                    bail!("watch path does not exist: {}", base_dir.display());
+                }
+                if !base_dir.is_dir() {
+                    bail!("watch glob base is not a directory: {}", base_dir.display());
+                }
+                targets.push(WatchTarget::Glob {
+                    root: base_dir,
+                    plan,
+                });
+            } else {
                 bail!("watch path does not exist: {}", root.display());
             }
         }
-        let seen = scan_watched_paths(&roots, include_ignored);
+        let seen = scan_watched_paths(&targets, include_ignored);
         Ok(Self {
-            roots,
+            targets,
             include_ignored,
             marker,
             seen,
@@ -164,7 +229,7 @@ impl WatchState {
     /// Poll watched paths once. Changes enter `pending` and are dispatched after
     /// one quiet poll cycle (debounce). Files without `marker` are skipped silently.
     pub fn poll(&mut self) -> Vec<TriggeredFile> {
-        let current = scan_watched_paths(&self.roots, self.include_ignored);
+        let current = scan_watched_paths(&self.targets, self.include_ignored);
         self.seen.retain(|p, _| current.contains_key(p));
         self.pending.retain(|p, _| current.contains_key(p));
         self.suppressed.retain(|p, _| current.contains_key(p));
@@ -259,6 +324,7 @@ mod tests {
             error: None,
             usage: Usage::default(),
             wall_ms: 1,
+            undo_saved: false,
         }
     }
 
@@ -425,6 +491,119 @@ mod tests {
     }
 
     #[test]
+    fn glob_watching_matches_existing_new_files_and_respects_gitignore() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(src.join("nested")).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "ignored.rs\n").unwrap();
+        let existing = src.join("existing.rs");
+        std::fs::write(&existing, "fn existing() {}\n").unwrap();
+        std::fs::write(src.join("notes.txt"), "// MERCURY:FILL ignored ext\n").unwrap();
+
+        let pattern = src.join("**").join("*.rs");
+        let mut state =
+            WatchState::new(vec![pattern.clone()], false, "MERCURY:FILL".to_string()).unwrap();
+        assert_eq!(state.tracked_count(), 1);
+
+        // Non-matching extension and gitignored .rs file must not trigger.
+        std::fs::write(src.join("nested").join("other.txt"), "// MERCURY:FILL\n").unwrap();
+        std::fs::write(src.join("ignored.rs"), "// MERCURY:FILL\n").unwrap();
+        assert!(state.poll().is_empty());
+        assert!(state.poll().is_empty());
+
+        // Existing and newly created matching .rs files trigger after one quiet poll.
+        std::fs::write(&existing, "// MERCURY:FILL existing\n").unwrap();
+        let created = src.join("nested").join("new.rs");
+        std::fs::write(&created, "// MERCURY:FILL created\n").unwrap();
+        assert!(state.poll().is_empty());
+        let ready = state.poll();
+        let ready_paths: Vec<PathBuf> = ready.into_iter().map(|t| t.path).collect();
+        assert_eq!(ready_paths, vec![existing, created]);
+
+        // With include_ignored = true, gitignored matching files are watched and triggered.
+        let mut state_inc =
+            WatchState::new(vec![pattern], true, "MERCURY:FILL".to_string()).unwrap();
+        std::fs::write(src.join("ignored.rs"), "// MERCURY:FILL updated\n").unwrap();
+        assert!(state_inc.poll().is_empty());
+        let ready_inc = state_inc.poll();
+        assert_eq!(ready_inc.len(), 1);
+        assert_eq!(ready_inc[0].path, src.join("ignored.rs"));
+    }
+
+    #[test]
+    fn glob_allows_zero_initial_matches_and_validates_syntax_and_base_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+
+        // Valid glob with zero initial matches succeeds and detects later matching files.
+        let mut state = WatchState::new(
+            vec![src.join("**").join("*.rs")],
+            false,
+            "MERCURY:FILL".to_string(),
+        )
+        .unwrap();
+        assert_eq!(state.tracked_count(), 0);
+        let later = src.join("later.rs");
+        std::fs::write(&later, "// MERCURY:FILL later\n").unwrap();
+        assert!(state.poll().is_empty());
+        let ready = state.poll();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].path, later);
+
+        // Invalid glob syntax returns UsageError at startup.
+        let bad_glob = WatchState::new(
+            vec![src.join("[z-a].rs")],
+            false,
+            "MERCURY:FILL".to_string(),
+        );
+        let err = match bad_glob {
+            Ok(_) => panic!("invalid glob syntax must fail"),
+            Err(e) => e,
+        };
+        assert!(err.downcast_ref::<crate::UsageError>().is_some());
+        assert!(err.to_string().contains("invalid watch glob pattern"));
+
+        // Missing glob base directory fails at startup.
+        let missing_base = WatchState::new(
+            vec![dir.path().join("missing").join("**").join("*.rs")],
+            false,
+            "MERCURY:FILL".to_string(),
+        );
+        assert!(missing_base
+            .err()
+            .expect("missing glob base must fail")
+            .to_string()
+            .contains("watch path does not exist"));
+
+        // Missing literal path fails at startup.
+        let missing_literal = WatchState::new(
+            vec![dir.path().join("missing.rs")],
+            false,
+            "MERCURY:FILL".to_string(),
+        );
+        assert!(missing_literal
+            .err()
+            .expect("missing literal path must fail")
+            .to_string()
+            .contains("watch path does not exist"));
+
+        // Existing literal file containing glob characters is watched literally.
+        let bracket_dir = dir.path().join("app").join("[id]");
+        std::fs::create_dir_all(&bracket_dir).unwrap();
+        let literal = bracket_dir.join("page.tsx");
+        std::fs::write(&literal, "export const x = 1;\n").unwrap();
+        let mut literal_state =
+            WatchState::new(vec![literal.clone()], false, "MERCURY:FILL".to_string()).unwrap();
+        assert_eq!(literal_state.tracked_count(), 1);
+        std::fs::write(&literal, "// MERCURY:FILL page\n").unwrap();
+        assert!(literal_state.poll().is_empty());
+        let ready_lit = literal_state.poll();
+        assert_eq!(ready_lit.len(), 1);
+        assert_eq!(ready_lit[0].path, literal);
+    }
+
+    #[test]
     fn overlapping_roots_deduplicate_and_preserve_first_root_path() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
@@ -501,7 +680,11 @@ mod tests {
 
         let mut canon_calls = 0usize;
         let scanned = scan_watched_paths_with(
-            &[dir.path().to_path_buf(), sub_a.clone(), single.clone()],
+            &[
+                WatchTarget::Dir(dir.path().to_path_buf()),
+                WatchTarget::Dir(sub_a.clone()),
+                WatchTarget::File(single.clone()),
+            ],
             false,
             |p| {
                 canon_calls += 1;
