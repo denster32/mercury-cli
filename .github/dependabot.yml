@@ -17,3 +17,11 @@ updates:
       cargo:
         patterns:
           - "*"
+    # The minimum Rust version is 1.85, and new major versions tend to raise it.
+    # Take those by hand, when there is a reason to.
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      # Needs a newer Rust than it declares.
+      - dependency-name: "ignore"
+        versions: [">=0.4.26"]

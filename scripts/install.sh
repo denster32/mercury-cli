@@ -16,7 +16,7 @@ Notes:
   - Omitting --version installs the latest non-prerelease GitHub release.
   - Prerelease installs require an explicit --version (for example v2.0.0-alpha.2).
   - Release archives exist for macOS arm64, Linux x86_64 and Linux arm64.
-  - Other platforms: cargo install --git https://github.com/denster32/mercury-cli
+  - Other platforms: cargo install --locked --git https://github.com/denster32/mercury-cli
 EOF
 }
 

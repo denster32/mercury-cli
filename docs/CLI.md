@@ -84,7 +84,7 @@ Options:
       --require-clean-git        Refuse to write if the target output file has uncommitted or untracked git changes (requires --output)
       --no-undo                  Skip saving a pre-write undo snapshot for this run (requires --output)
       --continue                 Continue the most recent `mercury gen` conversation (needs `history = true` in config)
-      --cid <ID>                 Resume a saved `mercury gen` conversation by ID (needs `history = true` in config) [aliases: --conversation]
+      --cid <ID>                 Resume a saved `mercury gen` conversation by ID (needs `history = true` in config) [alias: --conversation]
   -h, --help                     Print help
 ```
 
@@ -104,7 +104,7 @@ Options:
       --no-instructions          Skip project and global config instructions for this session
       --max-tokens <MAX_TOKENS>  Maximum completion tokens per turn
       --continue                 Continue the most recent saved conversation (needs `history = true` in config)
-      --cid <ID>                 Resume a saved conversation by ID (needs `history = true` in config) [aliases: --conversation]
+      --cid <ID>                 Resume a saved conversation by ID (needs `history = true` in config) [alias: --conversation]
       --no-stream                Disable token streaming and print each reply only after completion
   -h, --help                     Print help
 ```
@@ -470,7 +470,7 @@ Options:
       --global           Write to the global config path (~/.config/mercury/config.toml, ~/.claude.json, ~/.cursor/mcp.json, ~/.gemini/settings.json, or ~/.config/zed/settings.json; not supported with --mcp vscode)
       --force            Overwrite an existing config file or differing `mercury` MCP server entry
       --mcp <HOST>       Register `mercury mcp` in a host MCP config (claude, codex, cursor, vscode, windsurf, gemini, or zed) [possible values: claude, codex, cursor, vscode, windsurf, gemini, zed]
-  -y, --non-interactive  Skip interactive prompts and write the static starter config template [aliases: --yes]
+  -y, --non-interactive  Skip interactive prompts and write the static starter config template [alias: --yes]
   -h, --help             Print help
 ```
 

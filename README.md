@@ -24,7 +24,7 @@ curl -fsSL https://raw.githubusercontent.com/denster32/mercury-cli/main/scripts/
 This README describes `main`, which is ahead of that release. To get everything below, build from source with Rust 1.85 or newer:
 
 ```bash
-cargo install --git https://github.com/denster32/mercury-cli
+cargo install --locked --git https://github.com/denster32/mercury-cli
 ```
 
 ## Pick a model
