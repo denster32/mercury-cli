@@ -186,6 +186,8 @@ ZENMUX_API_KEY = "your-zenmux-key"
 
 A mistake in the arguments (an unknown field, two selectors at once, an empty `jobs`) comes back as JSON-RPC error `-32602`. A failure while running (a missing file, a provider error, a failed `verify`) comes back as a normal result with `isError: true`. Paths are relative to the server's working directory.
 
+With `_meta.progressToken` on the request, `mercury_edit`, `mercury_fill` and `mercury_batch` send a `notifications/progress` for each finished file or job. A `notifications/cancelled` stops the call: no further model requests, nothing written, and a running `verify` is killed and rolled back.
+
 Results carry the same report twice, as `structuredContent` and as compact JSON text for clients that only read text. On big runs, pass `diff: "stat"` to get line counts instead of whole diffs and let `verify` do the checking.
 
 #### Shared parameters

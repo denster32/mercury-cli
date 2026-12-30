@@ -2712,7 +2712,7 @@ pub async fn run_in_memory_job(
 /// Run every job concurrently, then (if asked) write all changes, verify once,
 /// and roll every write back on verification failure.
 pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> RunReport {
-    run_jobs_with_normalized(client, jobs, opts, None, None).await
+    run_jobs_with_normalized(client, jobs, opts, None, None, None::<fn(ProgressEvent)>).await
 }
 
 /// Like [`run_jobs`], invoking `on_progress` as each file job completes.
@@ -2737,13 +2737,17 @@ where
     .await
 }
 
-pub(crate) async fn run_jobs_with_normalized(
+pub(crate) async fn run_jobs_with_normalized<P>(
     client: &Client,
     jobs: &[FileJob],
     opts: &RunOptions,
     normalized_paths: Option<&[PathBuf]>,
     permits: Option<Arc<Semaphore>>,
-) -> RunReport {
+    on_progress: Option<P>,
+) -> RunReport
+where
+    P: FnMut(ProgressEvent),
+{
     run_jobs_with_normalized_and_writer(
         client,
         jobs,
@@ -2751,7 +2755,7 @@ pub(crate) async fn run_jobs_with_normalized(
         normalized_paths,
         permits,
         |path, content| Box::pin(write_atomic(path, content)),
-        None::<fn(ProgressEvent)>,
+        on_progress,
     )
     .await
 }
@@ -4380,7 +4384,7 @@ impl PathExpansionCollector for TargetCollector<'_> {
         }
         if self.expanded_files >= self.max_expanded_files {
             bail!(
-                "target expansion exceeds maximum of {} files; narrow the directory or glob pattern",
+                "target expansion exceeds maximum of {} files; narrow the directory or glob pattern, or name the files yourself (an unquoted shell glob does)",
                 self.max_expanded_files
             );
         }

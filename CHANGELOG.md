@@ -20,6 +20,8 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ### Added
 
+- `mercury mcp` honors `notifications/cancelled`. Before, a call the user had stopped went on spending and then wrote its files anyway. Now it stops asking the model, writes nothing, and rolls back if its `verify` is running.
+- MCP `mercury_edit`, `mercury_fill` and `mercury_batch` report progress per finished file or job when the request has a `progressToken`.
 - `edit --patch` (`patch` in batch jobs and over MCP): the model returns only the changed lines as SEARCH/REPLACE blocks instead of the whole file, so a small change to a long file costs a small answer. Blocks must match exactly one place, and one that does not is sent back to the model once. Files too long to rewrite in one answer (above roughly 110 KB) are patched automatically; before, those edits ran into the output limit and failed.
 - `--keep-passing` for `edit`, `fill` and `batch` (`keep_passing` over MCP): when `--verify` fails, only the files that make it fail are reverted and the rest stay. The culprits come from the file names in the check's output, or from bisection when it names none, with at most 12 extra runs of the check. Exit code `4`; `verify.kept_passing` and `error_code: "verify_failed"` report it under `--json`.
 - `verify_retries` on the MCP `mercury_edit`, `mercury_fill` and `mercury_batch` tools.
