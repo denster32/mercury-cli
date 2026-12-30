@@ -591,6 +591,160 @@ finally:
     assert_eq!(user_prompt(&stub.last()), "say hi");
 }
 
+/// A Markdown file whose code samples use plain ``` fences, which look exactly
+/// like the end of the model's own fenced answer.
+#[test]
+fn edit_and_fill_keep_markdown_after_plain_code_blocks() {
+    let doc = "# Guide\n\nIntro.\n\n```\nnpm install\n```\n\nMiddle.\n\n```bash\nnpm test\n```\n\nThe end.\n";
+    let want = doc.replace("# Guide", "# User guide");
+    for ticks in ["```", "````"] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("README.md");
+        std::fs::write(&file, doc).unwrap();
+        let answer = format!("{ticks}markdown\n{want}{ticks}\n");
+        let stub = Stub::start(move |_, _| (200, reply(&answer)));
+        let cfg = stub_config(dir.path(), &stub.url);
+        mercury(dir.path(), &cfg)
+            .args(["edit", "README.md", "-i", "rename the heading", "--write"])
+            .assert()
+            .success();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), want);
+        let prompt = user_prompt(&stub.last()).to_string();
+        assert!(prompt.contains("````md\n# Guide"), "{prompt}");
+        assert!(
+            prompt.contains("open and close your answer with 4 backticks"),
+            "{prompt}"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("README.md");
+    std::fs::write(&file, "# Guide\n\n<!-- MERCURY:FILL usage -->\n\nEnd.\n").unwrap();
+    let stub = Stub::start(|_, _| {
+        (
+            200,
+            reply("```\nRun:\n\n```\nmake\n```\n\nThen:\n\n```\nmake test\n```\n```"),
+        )
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["fill", "README.md", "--write"])
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "# Guide\n\nRun:\n\n```\nmake\n```\n\nThen:\n\n```\nmake test\n```\n\nEnd.\n"
+    );
+}
+
+/// A file with `n` numbered lines and the answer that changes line 7 of it.
+fn patch_fixture(dir: &Path, n: usize) -> (String, String, String) {
+    let old: String = (0..n).map(|i| format!("let v{i} = {i};\n")).collect();
+    std::fs::write(dir.join("a.rs"), &old).unwrap();
+    let new = old.replace("let v7 = 7;\n", "let v7 = 70;\n");
+    let answer = "<<<<<<< SEARCH\nlet v7 = 7;\n=======\nlet v7 = 70;\n>>>>>>> REPLACE".to_string();
+    (old, new, answer)
+}
+
+#[test]
+fn edit_patch_applies_search_replace_blocks_and_retries_a_bad_one_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, new, answer) = patch_fixture(dir.path(), 50);
+    let stub = Stub::start(move |_, n| {
+        let bad = answer.replace("let v7 = 7;", "let v7 = 8;");
+        (200, reply(if n == 1 { &bad } else { &answer }))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "edit",
+            "a.rs",
+            "-i",
+            "make v7 70",
+            "--patch",
+            "--write",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.rs")).unwrap(),
+        new
+    );
+    let reqs = stub.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2);
+    assert!(user_prompt(&reqs[0]).contains("<<<<<<< SEARCH"));
+    assert!(!user_prompt(&reqs[0]).contains("Return the entire updated file"));
+    let retry = reqs[1]["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(retry.contains("block 1 are not in the file"), "{retry}");
+    // Both calls are paid for, so both are counted.
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        v["usage"]["prompt_tokens"],
+        2 * reply("x")["usage"]["prompt_tokens"].as_i64().unwrap()
+    );
+}
+
+#[test]
+fn edit_patch_leaves_the_file_alone_when_blocks_never_fit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, ..) = patch_fixture(dir.path(), 50);
+    let stub = Stub::start(|_, _| (200, reply("let v7 = 70;")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["edit", "a.rs", "-i", "x", "--patch", "--write"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("no SEARCH/REPLACE blocks"));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.rs")).unwrap(),
+        old
+    );
+    assert_eq!(stub.requests.lock().unwrap().len(), 2);
+    mercury(dir.path(), &cfg)
+        .args(["edit", "a.rs", "-i", "x", "--patch", "--lines", "1:2"])
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn edit_patches_files_too_long_to_rewrite_in_one_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, new, answer) = patch_fixture(dir.path(), 7000);
+    assert!(old.len() > 112_000);
+    let stub = Stub::start(move |_, _| (200, reply(&answer)));
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["edit", "a.rs", "-i", "make v7 70", "--write"])
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.rs")).unwrap(),
+        new
+    );
+    assert_eq!(stub.last()["max_tokens"], 8192);
+}
+
+#[test]
+fn edit_refuses_to_leave_a_markdown_code_block_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("README.md");
+    let doc = "# Guide\n\n```\nnpm install\n```\n\nThe end.\n";
+    std::fs::write(&file, doc).unwrap();
+    let stub = Stub::start(|_, _| (200, reply("````\n# Guide\n\n```\nnpm install\n````")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["edit", "README.md", "-i", "x", "--write"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("unclosed code block"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), doc);
+}
+
 #[test]
 fn falls_back_when_first_provider_is_down() {
     let dir = tempfile::tempdir().unwrap();
@@ -958,6 +1112,67 @@ fn mcp_server_lists_and_calls_tools() {
         std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
         "b\n"
     );
+}
+
+#[test]
+fn mcp_diff_stat_returns_line_counts_instead_of_diffs() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```\nONE\ntwo\nthree\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let call = |id: u32, name: &str, args: Value| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": name, "arguments": args}})
+        .to_string()
+    };
+    let job = json!({"op": "edit", "file": "a.txt", "instruction": "x"});
+    let input = [
+        call(
+            1,
+            "mercury_edit",
+            json!({"files": ["a.txt"], "instruction": "x", "diff": "stat"}),
+        ),
+        call(2, "mercury_batch", json!({"jobs": [job], "diff": "stat"})),
+        call(
+            3,
+            "mercury_edit",
+            json!({"files": ["a.txt"], "instruction": "x"}),
+        ),
+        call(
+            4,
+            "mercury_edit",
+            json!({"files": ["a.txt"], "instruction": "x", "diff": "none"}),
+        ),
+    ]
+    .join("\n");
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let by_id = |id: u32| replies.iter().find(|r| r["id"] == id).unwrap();
+    for (id, list) in [(1, "files"), (2, "results")] {
+        let entry = &by_id(id)["result"]["structuredContent"][list][0];
+        assert!(entry.get("diff").is_none(), "{entry}");
+        assert_eq!((&entry["added"], &entry["removed"]), (&json!(2), &json!(1)));
+    }
+    let full = &by_id(3)["result"];
+    assert!(full["structuredContent"]["files"][0]["diff"].is_string());
+    // The text copy is the same report, without indentation.
+    let text = full["content"][0]["text"].as_str().unwrap();
+    assert!(!text.contains('\n'));
+    assert_eq!(
+        serde_json::from_str::<Value>(text).unwrap(),
+        full["structuredContent"]
+    );
+    assert_eq!(by_id(4)["error"]["code"], -32602);
 }
 
 #[test]
@@ -1593,7 +1808,7 @@ fn mcp_supports_fill_generate_and_batch_options_and_verify_implies_write() {
     let tools = replies[0]["result"]["tools"].as_array().unwrap();
     let fill_props = &tools[1]["inputSchema"]["properties"];
     assert!(fill_props.get("verify").is_some());
-    assert!(fill_props.get("context_files").is_some());
+    assert!(fill_props.get("context").is_some());
     assert!(fill_props.get("max_tokens").is_some());
     assert!(tools[2]["inputSchema"]["properties"]
         .get("max_tokens")
@@ -3358,8 +3573,203 @@ fn mcp_concurrent_same_file_edits_preserve_both_updates() {
     assert!(final_text.contains("three\n"), "final={final_text:?}");
 }
 
+/// Somebody saves the file while the model is still working on it.
 #[test]
-fn mcp_concurrent_verify_calls_serialize_and_rollback_cleanly() {
+fn a_file_changed_during_the_model_call_is_not_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let mine = dir.path().join("mine.txt");
+    let other = dir.path().join("other.txt");
+    std::fs::write(&mine, "old\n").unwrap();
+    std::fs::write(&other, "old\n").unwrap();
+    let target = mine.clone();
+    let stub = Stub::start(move |req, _| {
+        if user_prompt(req).contains("`mine.txt`") {
+            std::fs::write(&target, "typed by hand\n").unwrap();
+        }
+        (200, reply("```\nnew\n```"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "edit",
+            "mine.txt",
+            "other.txt",
+            "-i",
+            "x",
+            "--write",
+            "--json",
+        ])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["files"][0]["error_code"], "file_changed");
+    assert_eq!(v["files"][0]["retryable"], true);
+    assert_eq!(v["files"][0]["written"], false);
+    assert_eq!(std::fs::read_to_string(&mine).unwrap(), "typed by hand\n");
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "new\n");
+}
+
+/// A running `mercury mcp` to talk to line by line.
+struct McpSession {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    lines: std::sync::mpsc::Receiver<Value>,
+}
+
+impl McpSession {
+    fn start(dir: &Path, cfg: &Path) -> Self {
+        let state = dir.join(".state");
+        let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("mercury"))
+            .current_dir(dir)
+            .env("XDG_STATE_HOME", state)
+            .arg("--config")
+            .arg(cfg)
+            .arg("mcp")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let (tx, lines) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for line in stdout.lines().map_while(Result::ok) {
+                if tx.send(serde_json::from_str(&line).unwrap()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            stdin,
+            lines,
+        }
+    }
+
+    fn send(&mut self, msg: &Value) {
+        writeln!(self.stdin, "{msg}").unwrap();
+    }
+
+    fn next(&self) -> Value {
+        self.lines.recv_timeout(Duration::from_secs(20)).unwrap()
+    }
+
+    /// Everything still to come once stdin is closed.
+    fn finish(mut self) -> Vec<Value> {
+        drop(self.stdin);
+        let rest = self.lines.iter().collect();
+        assert!(self.child.wait().unwrap().success());
+        rest
+    }
+}
+
+#[test]
+fn mcp_cancelled_calls_write_nothing_and_get_no_reply() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["slow.txt", "checked.txt"] {
+        std::fs::write(dir.path().join(name), "old\n").unwrap();
+    }
+    let release = Arc::new(AtomicBool::new(false));
+    let gate = Arc::clone(&release);
+    let stub = Stub::start_concurrent(move |req, _| {
+        if user_prompt(req).contains("`slow.txt`") {
+            for _ in 0..400 {
+                if gate.load(Ordering::SeqCst) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+        (200, reply("```\nnew\n```"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let mut mcp = McpSession::start(dir.path(), &cfg);
+    let edit = |id: u32, args: Value| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "mercury_edit", "arguments": args}})
+    };
+    let cancel = |id: u32| {
+        json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": {"requestId": id}})
+    };
+
+    // While the model is thinking.
+    mcp.send(&edit(
+        1,
+        json!({"files": ["slow.txt"], "instruction": "x", "write": true}),
+    ));
+    while stub.requests.lock().unwrap().is_empty() {
+        thread::sleep(Duration::from_millis(10));
+    }
+    mcp.send(&cancel(1));
+
+    // While the check is running: the write has happened and must be undone.
+    #[cfg(unix)]
+    {
+        let check = "touch started && sleep 30";
+        mcp.send(&edit(
+            2,
+            json!({"files": ["checked.txt"], "instruction": "x", "verify": check}),
+        ));
+        while !dir.path().join("started").exists() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        mcp.send(&cancel(2));
+    }
+
+    // Cancelling something unknown is harmless, and the server is still there.
+    mcp.send(&cancel(99));
+    mcp.send(&json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}));
+    assert_eq!(mcp.next()["id"], 3);
+    let rest = mcp.finish();
+    release.store(true, Ordering::SeqCst);
+    assert!(rest.is_empty(), "{rest:?}");
+    for name in ["slow.txt", "checked.txt"] {
+        let text = std::fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!(text, "old\n", "{name}");
+    }
+}
+
+#[test]
+fn mcp_edit_and_batch_report_progress_per_file() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..3 {
+        std::fs::write(dir.path().join(format!("f{i}.txt")), "old\n").unwrap();
+    }
+    let stub = Stub::start(|_, _| (200, reply("```\nnew\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let mut mcp = McpSession::start(dir.path(), &cfg);
+    let jobs: Vec<Value> = (0..3)
+        .map(|i| json!({"op": "edit", "file": format!("f{i}.txt"), "instruction": "x"}))
+        .collect();
+    for (name, args) in [
+        (
+            "mercury_edit",
+            json!({"files": ["f0.txt", "f1.txt", "missing.txt"], "instruction": "x"}),
+        ),
+        ("mercury_batch", json!({"jobs": jobs})),
+    ] {
+        mcp.send(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": args, "_meta": {"progressToken": name}}}));
+        for done in 1..=3 {
+            let note = mcp.next();
+            assert_eq!(note["method"], "notifications/progress", "{note}");
+            assert_eq!(note["params"]["progressToken"], name);
+            assert_eq!(note["params"]["progress"], done);
+            assert_eq!(note["params"]["total"], 3);
+        }
+        assert_eq!(mcp.next()["id"], 1);
+    }
+    assert!(mcp.finish().is_empty());
+}
+
+#[test]
+fn mcp_concurrent_verify_calls_share_model_time_but_not_the_check() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let dir = tempfile::tempdir().unwrap();
@@ -3373,7 +3783,13 @@ fn mcp_concurrent_verify_calls_serialize_and_rollback_cleanly() {
     let stub = Stub::start_concurrent(move |_, _| {
         let now = a.fetch_add(1, Ordering::SeqCst) + 1;
         m.fetch_max(now, Ordering::SeqCst);
-        thread::sleep(Duration::from_millis(60));
+        // Answer once both calls are waiting for the model (or after a while).
+        for _ in 0..200 {
+            if m.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
         a.fetch_sub(1, Ordering::SeqCst);
         (200, reply("```\nupdated\n```"))
     });
@@ -3412,8 +3828,8 @@ fn mcp_concurrent_verify_calls_serialize_and_rollback_cleanly() {
     assert_eq!(replies.len(), 2);
     assert_eq!(
         max_active.load(Ordering::SeqCst),
-        1,
-        "concurrent verify calls must not overlap"
+        2,
+        "calls on different files must wait for the model side by side"
     );
 
     let by_id = |id: i64| replies.iter().find(|r| r["id"] == id).unwrap();
@@ -3443,7 +3859,7 @@ fn mcp_concurrent_verify_calls_serialize_and_rollback_cleanly() {
 }
 
 #[test]
-fn mcp_concurrent_batch_verify_serializes_with_edit_write() {
+fn mcp_concurrent_batch_verify_and_edit_share_model_time() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let dir = tempfile::tempdir().unwrap();
@@ -3457,7 +3873,13 @@ fn mcp_concurrent_batch_verify_serializes_with_edit_write() {
     let stub = Stub::start_concurrent(move |_, _| {
         let now = a.fetch_add(1, Ordering::SeqCst) + 1;
         m.fetch_max(now, Ordering::SeqCst);
-        thread::sleep(Duration::from_millis(60));
+        // Answer once both calls are waiting for the model (or after a while).
+        for _ in 0..200 {
+            if m.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
         a.fetch_sub(1, Ordering::SeqCst);
         (200, reply("```\nupdated\n```"))
     });
@@ -3487,8 +3909,8 @@ fn mcp_concurrent_batch_verify_serializes_with_edit_write() {
     assert_eq!(replies.len(), 2);
     assert_eq!(
         max_active.load(Ordering::SeqCst),
-        1,
-        "mercury_batch with verify must serialize against concurrent mercury_edit write"
+        2,
+        "calls on different files must wait for the model side by side"
     );
 
     let by_id = |id: i64| replies.iter().find(|r| r["id"] == id).unwrap();
@@ -3849,7 +4271,7 @@ fn mcp_rejects_unknown_mistyped_and_non_object_arguments_before_provider_call() 
 }
 
 #[test]
-fn mcp_batch_supports_fail_fast_no_instructions_oneof_schema_and_jobs_index_errors() {
+fn mcp_batch_supports_fail_fast_no_instructions_job_schema_and_jobs_index_errors() {
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::start(|body, _| {
         if body.to_string().contains("FAIL_TRIGGER") {
@@ -3902,7 +4324,7 @@ fn mcp_batch_supports_fail_fast_no_instructions_oneof_schema_and_jobs_index_erro
             .unwrap_or_else(|| panic!("missing reply id {id} in {replies:?}"))
     };
 
-    // 1. tools/list exposes fail_fast, no_instructions, and jobs.items.oneOf
+    // 1. tools/list exposes fail_fast, no_instructions, and the job schema
     let batch_tool = reply_of(1)["result"]["tools"]
         .as_array()
         .unwrap()
@@ -3913,7 +4335,10 @@ fn mcp_batch_supports_fail_fast_no_instructions_oneof_schema_and_jobs_index_erro
     assert_eq!(props["fail_fast"]["type"], "boolean");
     assert_eq!(props["no_instructions"]["type"], "boolean");
     assert_eq!(props["jobs"]["items"]["type"], "object");
-    assert_eq!(props["jobs"]["items"]["oneOf"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        props["jobs"]["items"]["properties"]["op"]["enum"],
+        json!(["edit", "fill", "gen"])
+    );
 
     // 2. no_instructions: true omitted GLOBAL_INSTR_TOKEN
     assert_eq!(reply_of(2)["result"]["isError"], false);
@@ -8598,41 +9023,6 @@ fn parse_help_subcommands(help: &str) -> Vec<String> {
     subcommands
 }
 
-fn parse_help_long_flags(help: &str) -> Vec<String> {
-    let mut flags = Vec::new();
-    let mut in_options = false;
-    for line in help.lines() {
-        let trimmed_line = line.trim();
-        if matches!(trimmed_line, "Options:" | "Global Options:") {
-            in_options = true;
-            continue;
-        }
-        if !in_options {
-            continue;
-        }
-        if trimmed_line.is_empty() {
-            in_options = false;
-            continue;
-        }
-        for tok in line.split_whitespace() {
-            let trimmed = tok.trim_end_matches(',');
-            if trimmed.starts_with("--")
-                && trimmed.len() > 2
-                && trimmed != "--help"
-                && trimmed != "--version"
-                && trimmed
-                    .chars()
-                    .skip(2)
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-            {
-                flags.push(trimmed.to_string());
-                break;
-            }
-        }
-    }
-    flags
-}
-
 fn extract_markdown_section<'a>(doc: &'a str, heading: &str) -> Option<&'a str> {
     let start = doc.find(heading)?;
     let rest = &doc[start + heading.len()..];
@@ -8665,25 +9055,40 @@ fn docs_mcp_tool_schemas_match_tools_list() {
         .expect("tools/list should return a tools array");
     assert!(!tools.is_empty(), "tools/list returned no tools");
 
-    let guide_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/AGENT_GUIDE.md");
+    let guide_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/REFERENCE.md");
     let guide = std::fs::read_to_string(&guide_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", guide_path.display()));
+
+    fn table_params(section: &str) -> std::collections::BTreeSet<&str> {
+        section
+            .lines()
+            .filter_map(|line| {
+                let rest = line.trim().strip_prefix("| `")?;
+                Some(&rest[..rest.find("` |")?])
+            })
+            .collect()
+    }
+    // Parameters several tools take are described once.
+    let shared = table_params(
+        extract_markdown_section(&guide, "#### Shared parameters")
+            .expect("docs/REFERENCE.md is missing `#### Shared parameters`"),
+    );
+    let all: std::collections::BTreeSet<&str> = tools
+        .iter()
+        .flat_map(|t| t["inputSchema"]["properties"].as_object().unwrap().keys())
+        .map(String::as_str)
+        .collect();
+    for param in &shared {
+        assert!(all.contains(param), "no tool takes shared `{param}`");
+    }
 
     for tool in tools {
         let name = tool["name"].as_str().expect("tool must have a string name");
         let heading = format!("#### `{name}`");
-        let section = extract_markdown_section(&guide, &heading).unwrap_or_else(|| {
-            panic!("docs/AGENT_GUIDE.md is missing a section headed `{heading}`")
-        });
+        let section = extract_markdown_section(&guide, &heading)
+            .unwrap_or_else(|| panic!("docs/REFERENCE.md is missing a section headed `{heading}`"));
 
-        let documented: std::collections::BTreeSet<&str> = section
-            .lines()
-            .filter_map(|line| {
-                let rest = line.trim().strip_prefix("| `")?;
-                let end = rest.find("` |")?;
-                Some(&rest[..end])
-            })
-            .collect();
+        let documented = table_params(section);
 
         let properties = tool["inputSchema"]["properties"]
             .as_object()
@@ -8691,154 +9096,196 @@ fn docs_mcp_tool_schemas_match_tools_list() {
 
         for param in properties.keys() {
             assert!(
-                documented.contains(param.as_str()),
-                "docs/AGENT_GUIDE.md is missing MCP parameter `{param}` in the `{name}` table"
+                documented.contains(param.as_str()) || shared.contains(param.as_str()),
+                "docs/REFERENCE.md is missing MCP parameter `{param}` in the `{name}` table"
             );
         }
         for doc_param in &documented {
             assert!(
                 properties.contains_key(*doc_param),
-                "docs/AGENT_GUIDE.md documents unknown MCP parameter `{doc_param}` in the `{name}` table"
+                "docs/REFERENCE.md documents unknown MCP parameter `{doc_param}` in the `{name}` table"
             );
         }
     }
 }
 
+fn parse_help_long_flags(help: &str) -> Vec<String> {
+    let flags = help.lines().filter_map(help_line_flag);
+    flags
+        .filter(|flag| !matches!(*flag, "--help" | "--version"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// `mercury [PATH] --help`, the same on every platform and in every environment.
+fn help_text(path: &[&str]) -> String {
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
+    // clap prints the current value of variables such as MERCURY_MODEL.
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("MERCURY_") {
+            cmd.env_remove(name);
+        }
+    }
+    let out = cmd.args(path).arg("--help").assert().success();
+    String::from_utf8(out.get_output().stdout.clone())
+        .unwrap()
+        .replace("\r\n", "\n")
+        .replace("mercury.exe", "mercury")
+}
+
+/// The `--flag` that a line of help introduces, if it does.
+fn help_line_flag(line: &str) -> Option<&str> {
+    let flag = line
+        .split_whitespace()
+        .take(2)
+        .find(|word| word.starts_with("--"))?;
+    line.trim_start().starts_with('-').then_some(flag)
+}
+
+/// Append the section for one command, and those of its subcommands.
+fn cli_reference_section(path: &[&str], doc: &mut String) {
+    let help = help_text(path);
+    let (own, global) = help
+        .split_once("\nGlobal Options:\n")
+        .map_or((help.as_str(), ""), |(own, global)| (own, global));
+    let own: Vec<&str> = own.lines().map(str::trim_end).collect();
+    let own = own.join("\n");
+    doc.push_str(&format!(
+        "\n{} mercury {}\n\n```text\n{}\n```\n",
+        "#".repeat(path.len() + 1),
+        path.join(" "),
+        own.trim()
+    ));
+    let honored: Vec<String> = global
+        .lines()
+        .filter_map(help_line_flag)
+        .map(|flag| format!("`{flag}`"))
+        .collect();
+    if !honored.is_empty() {
+        doc.push_str(&format!("\nGlobal options: {}\n", honored.join(", ")));
+    }
+    for sub in parse_help_subcommands(&help) {
+        let mut path = path.to_vec();
+        path.push(&sub);
+        cli_reference_section(&path, doc);
+    }
+}
+
+/// `docs/CLI.md` is written by this test, so it always matches the binary.
 #[test]
-fn docs_cli_subcommands_and_flags_match_help() {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let docs: [(&str, String); 3] = [
-        "README.md",
-        "docs/AGENT_GUIDE.md",
-        "skills/mercury/SKILL.md",
-    ]
-    .map(|rel| {
-        let body = std::fs::read_to_string(manifest_dir.join(rel))
-            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
-        (rel, body)
-    });
-
-    let top_help_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
-        .arg("--help")
-        .assert()
-        .success()
-        .get_output()
-        .clone();
-    let top_help = String::from_utf8(top_help_out.stdout).unwrap();
-
-    let subcommands = parse_help_subcommands(&top_help);
-    assert!(
-        !subcommands.is_empty(),
-        "failed to parse subcommands from `mercury --help`"
+fn docs_cli_reference_matches_help() {
+    let top = help_text(&[]);
+    let lines: Vec<&str> = top.lines().map(str::trim_end).collect();
+    let mut doc = format!(
+        "# Command reference\n\n\
+         <!-- Generated from `mercury --help`. After changing the CLI, run:\n     \
+         MERCURY_UPDATE_DOCS=1 cargo test --test cli docs_cli_reference -->\n\n\
+         Every command and flag, as `--help` prints them. \
+         [REFERENCE.md](REFERENCE.md) explains how they work together.\n\n\
+         Global options can go before or after the command. Each command lists the ones it takes, \
+         and any other is a usage error.\n\n```text\n{}\n```\n",
+        lines.join("\n").trim()
     );
-    for subcmd in &subcommands {
-        let needle = format!("mercury {subcmd}");
-        for (rel, body) in &docs {
-            assert!(
-                body.contains(&needle),
-                "{rel} is missing shipped CLI subcommand `{subcmd}` (expected `{needle}`)"
-            );
+    let subcommands = parse_help_subcommands(&top);
+    assert!(subcommands.len() > 10, "could not parse `mercury --help`");
+    for sub in &subcommands {
+        cli_reference_section(&[sub], &mut doc);
+    }
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/CLI.md");
+    if std::env::var_os("MERCURY_UPDATE_DOCS").is_some() {
+        std::fs::write(&path, &doc).unwrap();
+    }
+    let on_disk = std::fs::read_to_string(&path)
+        .unwrap_or_default()
+        .replace("\r\n", "\n");
+    if on_disk != doc {
+        let (line, want) = doc
+            .lines()
+            .enumerate()
+            .find(|(i, line)| on_disk.lines().nth(*i) != Some(line))
+            .unwrap_or((on_disk.lines().count(), "(end of file)"));
+        panic!(
+            "docs/CLI.md is out of date at line {}: expected `{want}`. Run \
+             `MERCURY_UPDATE_DOCS=1 cargo test --test cli docs_cli_reference` and commit the result.",
+            line + 1
+        );
+    }
+}
+
+/// The words of a shell line up to a comment, a pipe or a redirect, with each quoted string as
+/// one word that never looks like a flag.
+fn shell_words(line: &str) -> Vec<String> {
+    let mut words = vec![String::new()];
+    let mut quoted = false;
+    for c in line.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                words.last_mut().unwrap().push('"');
+            }
+            _ if quoted => {}
+            '#' | '|' | '<' | '>' => break,
+            c if c.is_whitespace() => words.push(String::new()),
+            c => words.last_mut().unwrap().push(c),
         }
     }
+    words.retain(|word| !word.is_empty());
+    words
+}
 
-    let global_flags = parse_help_long_flags(&top_help);
-    assert!(
-        !global_flags.is_empty(),
-        "failed to parse global flags from `mercury --help`"
-    );
-    for flag in &global_flags {
+/// The guides people and agents read first show only commands that exist, and stay short: an
+/// agent pays for the skill and the guide in every session that loads them.
+#[test]
+fn docs_examples_use_real_commands_and_stay_short() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let subcommands = parse_help_subcommands(&help_text(&[]));
+    for (rel, max_bytes) in [
+        ("README.md", 10_000),
+        ("docs/REFERENCE.md", usize::MAX),
+        ("docs/AGENT_GUIDE.md", 6_000),
+        ("skills/mercury/SKILL.md", 4_000),
+    ] {
+        let doc = std::fs::read_to_string(root.join(rel)).unwrap();
         assert!(
-            docs[0].1.contains(flag),
-            "README.md is missing shipped global CLI flag `{flag}`"
+            doc.len() <= max_bytes,
+            "{rel} is {} bytes, over its {max_bytes}. Put details in docs/REFERENCE.md.",
+            doc.len()
         );
-    }
-
-    let edit_help_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
-        .args(["edit", "--help"])
-        .assert()
-        .success()
-        .get_output()
-        .clone();
-    let edit_flags = parse_help_long_flags(&String::from_utf8(edit_help_out.stdout).unwrap());
-
-    let gen_help_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
-        .args(["gen", "--help"])
-        .assert()
-        .success()
-        .get_output()
-        .clone();
-    let gen_flags = parse_help_long_flags(&String::from_utf8(gen_help_out.stdout).unwrap());
-
-    let batch_help_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
-        .args(["batch", "--help"])
-        .assert()
-        .success()
-        .get_output()
-        .clone();
-    let batch_flags = parse_help_long_flags(&String::from_utf8(batch_help_out.stdout).unwrap());
-
-    let init_help_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
-        .args(["init", "--help"])
-        .assert()
-        .success()
-        .get_output()
-        .clone();
-    let init_flags = parse_help_long_flags(&String::from_utf8(init_help_out.stdout).unwrap());
-
-    let key_flags = [
-        "--filename",
-        "--lines",
-        "--regex",
-        "--symbol",
-        "--context",
-        "--include-ignored",
-        "--max-tokens",
-        "--no-edit-guards",
-        "--failed-out",
-        "--fail-fast",
-        "--write",
-        "--confirm",
-        "--verify",
-        "--verify-timeout",
-        "--verify-retries",
-        "--code",
-        "--schema",
-        "--stream",
-        "--output",
-        "--continue",
-        "--cid",
-        "--profile",
-        "--config",
-        "--max-cost",
-        "--extra",
-        "--color",
-        "--dry-run",
-        "--json",
-        "--mcp",
-    ];
-    for flag in key_flags {
-        let flag_str = flag.to_string();
-        assert!(
-            global_flags.contains(&flag_str)
-                || edit_flags.contains(&flag_str)
-                || gen_flags.contains(&flag_str)
-                || batch_flags.contains(&flag_str)
-                || init_flags.contains(&flag_str),
-            "expected key flag `{flag}` to be present in CLI --help output"
-        );
-        for (rel, body) in &docs {
-            assert!(
-                body.contains(flag),
-                "{rel} is missing key CLI flag `{flag}`"
-            );
+        let mut examples = 0;
+        for line in doc.lines() {
+            let Some(at) = line
+                .find("mercury ")
+                .filter(|at| *at == 0 || line[..*at].ends_with("| ") || line[..*at].ends_with('`'))
+            else {
+                continue;
+            };
+            let command = &line[at..];
+            // Inline code ends at the backtick; a code block line has none outside quotes.
+            let command = if at > 0 && line[..at].ends_with('`') {
+                command.split('`').next().unwrap()
+            } else {
+                command
+            };
+            let words = shell_words(command);
+            let Some(sub) = words.get(1).filter(|sub| subcommands.contains(sub)) else {
+                continue;
+            };
+            examples += 1;
+            let mut help = help_text(&[sub]);
+            if let Some(nested) = words.get(2) {
+                if parse_help_subcommands(&help).contains(nested) {
+                    help = help_text(&[sub, nested]);
+                }
+            }
+            for flag in words.iter().filter(|word| word.starts_with("--")) {
+                assert!(
+                    help.lines().any(|line| help_line_flag(line) == Some(flag)),
+                    "{rel} shows `{flag}`, which `mercury {sub}` does not take: {line}"
+                );
+            }
         }
-    }
-
-    for (rel, body) in &docs {
-        assert!(
-            body.contains("`completions`, `gen --stream`, and `mcp`"),
-            "{rel} should list `completions`, `gen --stream`, and `mcp` as `--json` exclusions"
-        );
+        assert!(examples > 3, "{rel}: found only {examples} example(s)");
     }
 }
 
@@ -18053,6 +18500,40 @@ mod signal_shutdown_tests {
         assert_no_mercury_tmp_files(dir.path());
     }
 
+    /// Node-based agent hosts leave a socket open on stdin and never write to it.
+    #[test]
+    fn gen_with_prompt_skips_a_silent_socket_but_reads_one_with_data() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        let dir = tempfile::tempdir().unwrap();
+        let stub = Stub::start(|req, _| (200, reply(&format!("echo:{}", user_prompt(req)))));
+        let cfg = stub_config(dir.path(), &stub.url);
+        let run = |sent: Option<&str>| {
+            let (mut ours, theirs) = UnixStream::pair().unwrap();
+            if let Some(text) = sent {
+                ours.write_all(text.as_bytes()).unwrap();
+                ours.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+            let child = mercury_std(dir.path(), &cfg)
+                .args(["-q", "gen", "say hi"])
+                .stdin(Stdio::from(OwnedFd::from(theirs)))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let t0 = std::time::Instant::now();
+            let out = child.wait_with_output().unwrap();
+            // `ours` stays open until here, so the child never sees EOF on its own.
+            drop(ours);
+            assert!(out.status.success(), "{out:?}");
+            assert!(t0.elapsed() < Duration::from_secs(20));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert_eq!(run(None), "echo:say hi\n");
+        assert_eq!(run(Some("data")), "echo:say hi\n\ndata\n");
+    }
+
     #[test]
     fn sigterm_and_sigint_during_gen_stdin_pipe_exit_promptly() {
         let dir = tempfile::tempdir().unwrap();
@@ -23799,6 +24280,170 @@ fn verify_retries_usage_validation() {
         ])
         .assert()
         .code(2);
+}
+
+/// Six files, one instruction; the model breaks the ones in `bad` (marked BAD).
+#[cfg(unix)]
+fn keep_passing_fixture(bad: &'static [usize]) -> (tempfile::TempDir, PathBuf, Stub) {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..6 {
+        std::fs::write(dir.path().join(format!("f{i}.rs")), format!("// old {i}\n")).unwrap();
+    }
+    let stub = Stub::start(move |req, _| {
+        let prompt = user_prompt(req);
+        let i = (0..6)
+            .find(|i| prompt.contains(&format!("`f{i}.rs`")))
+            .unwrap();
+        let repaired = prompt.contains("failed verification");
+        let word = if bad.contains(&i) && !repaired {
+            "BAD"
+        } else {
+            "new"
+        };
+        (200, reply(&format!("```\n// {word} {i}\n```")))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    (dir, cfg, stub)
+}
+
+#[cfg(unix)]
+#[test]
+fn keep_passing_reverts_only_the_files_that_fail_verify() {
+    // `grep -n` names the culprits; `grep -q` leaves mercury to bisect.
+    for (check, bad, runs) in [
+        ("! grep -n BAD f*.rs", &[1usize, 4][..], 1),
+        ("! grep -q BAD f*.rs", &[4][..], 5),
+    ] {
+        let (dir, cfg, _stub) = keep_passing_fixture(bad);
+        let state = tempfile::tempdir().unwrap();
+        let mut args = vec!["edit"];
+        let names: Vec<String> = (0..6).map(|i| format!("f{i}.rs")).collect();
+        args.extend(names.iter().map(String::as_str));
+        args.extend(["-i", "x", "--keep-passing", "--json", "--verify", check]);
+        let out = mercury(dir.path(), &cfg)
+            .env("XDG_STATE_HOME", state.path())
+            .args(&args)
+            .assert()
+            .code(4)
+            .get_output()
+            .clone();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["verify"]["passed"], true);
+        let kept = &v["verify"]["kept_passing"];
+        assert_eq!(kept["kept"], 6 - bad.len());
+        assert_eq!(kept["reverted"], bad.len());
+        assert!(kept["verify_runs"].as_u64().unwrap() <= runs, "{kept}");
+        for i in 0..6 {
+            let text = std::fs::read_to_string(dir.path().join(format!("f{i}.rs"))).unwrap();
+            let file = &v["files"][i];
+            if bad.contains(&i) {
+                assert_eq!(text, format!("// old {i}\n"));
+                assert_eq!(file["reverted"], true);
+                assert_eq!(file["error_code"], "verify_failed");
+            } else {
+                assert_eq!(text, format!("// new {i}\n"));
+                assert_eq!(file["written"], true);
+            }
+        }
+        // The files that stayed can still be undone.
+        mercury(dir.path(), &cfg)
+            .env("XDG_STATE_HOME", state.path())
+            .arg("undo")
+            .assert()
+            .success();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("f0.rs")).unwrap(),
+            "// old 0\n"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn keep_passing_rolls_everything_back_when_the_check_never_passes() {
+    let (dir, cfg, _stub) = keep_passing_fixture(&[1]);
+    mercury(dir.path(), &cfg)
+        .args(["edit", "f0.rs", "f1.rs", "-i", "x", "--keep-passing"])
+        .args(["--verify", "exit 1"])
+        .assert()
+        .code(3)
+        .stderr(predicates::str::contains("all changes rolled back"));
+    for i in 0..2 {
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(format!("f{i}.rs"))).unwrap(),
+            format!("// old {i}\n")
+        );
+    }
+    mercury(dir.path(), &cfg)
+        .args(["edit", "f0.rs", "-i", "x", "--keep-passing"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains(
+            "--keep-passing requires --verify",
+        ));
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_retries_reprompt_only_the_files_the_check_names() {
+    let (dir, cfg, stub) = keep_passing_fixture(&[3]);
+    mercury(dir.path(), &cfg)
+        .args(["edit", "f*.rs", "-i", "x", "--verify-retries", "1"])
+        .args(["--verify", "! grep -n BAD f*.rs"])
+        .assert()
+        .success();
+    let prompts: Vec<String> = stub
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(user_prompt)
+        .collect();
+    assert_eq!(prompts.len(), 7, "six edits and one repair");
+    assert!(prompts[6].contains("`f3.rs`"));
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_edit_accepts_keep_passing_and_verify_retries() {
+    let (dir, cfg, _stub) = keep_passing_fixture(&[1]);
+    let call = |id: u32, extra: Value| {
+        let mut args = json!({"files": ["f0.rs", "f1.rs"], "instruction": "x"});
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "mercury_edit", "arguments": args}})
+        .to_string()
+    };
+    let input = [
+        call(1, json!({"keep_passing": true})),
+        call(2, json!({"verify": "true", "verify_retries": 9})),
+        call(
+            3,
+            json!({"verify": "! grep -n BAD f*.rs", "keep_passing": true}),
+        ),
+    ]
+    .join("\n");
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let by_id = |id: u32| replies.iter().find(|r| r["id"] == id).unwrap();
+    assert_eq!(by_id(1)["error"]["code"], -32602);
+    assert_eq!(by_id(2)["error"]["code"], -32602);
+    let v = &by_id(3)["result"]["structuredContent"];
+    assert_eq!(v["verify"]["kept_passing"]["kept"], 1);
+    assert_eq!(v["files"][1]["reverted"], true);
 }
 
 #[test]

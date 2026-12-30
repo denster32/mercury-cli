@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use similar::TextDiff;
 use tokio::sync::Semaphore;
 
+use crate::patch;
 use crate::provider::{ChatOptions, Client, Completion, Message, StreamSink, Usage};
 use crate::UsageError;
 
@@ -23,6 +24,10 @@ const EDIT_SYSTEM: &str = "You are a precise code-editing engine called by anoth
 Apply the requested change and nothing else. Preserve formatting, comments, ordering and \
 style of untouched code exactly. Do not add explanations. Output the complete result in a \
 single fenced code block.";
+
+const PATCH_SYSTEM: &str = "You are a precise code-editing engine called by another AI agent. \
+Apply the requested change and nothing else. Keep the file's style. Answer with \
+SEARCH/REPLACE blocks only, without explanations.";
 
 const FILL_SYSTEM: &str = "You are a code infilling engine called by another AI agent. You \
 receive the code before and after a hole and write only the code that belongs in the hole, \
@@ -74,6 +79,91 @@ fn parse_fence(line: &str) -> Option<(usize, &str)> {
         return None;
     }
     Some((ticks, info))
+}
+
+/// A backtick fence longer than any fence inside `bodies`, so prompt sections
+/// that contain Markdown stay unambiguous. Plain code keeps the usual three.
+pub(crate) fn fence_around<'a>(bodies: impl IntoIterator<Item = &'a str>) -> String {
+    let longest = bodies
+        .into_iter()
+        .flat_map(str::lines)
+        .filter_map(|l| {
+            let ticks = l.trim_start().bytes().take_while(|&b| b == b'`').count();
+            (ticks >= 3).then_some(ticks)
+        })
+        .max();
+    "`".repeat(longest.map_or(3, |n| n + 1))
+}
+
+/// Whether the text a model writes for this file may itself contain fences.
+fn may_contain_fences(path: &Path, original: &str) -> bool {
+    let markdown = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "md" | "mdx" | "markdown" | "mdc" | "qmd" | "rmd"
+        )
+    });
+    markdown || original.lines().any(|l| parse_fence(l).is_some())
+}
+
+fn answer_fence_rule(fence: &str) -> String {
+    format!(
+        "\n\nThe content can hold ``` lines of its own, so open and close your answer with \
+         {} backticks ({fence}).",
+        fence.len()
+    )
+}
+
+/// True when every fenced block opened in `text` is closed again.
+fn fences_balanced(text: &str) -> bool {
+    let mut open: Option<usize> = None;
+    for (ticks, info) in text.lines().filter_map(parse_fence) {
+        match open {
+            None => open = Some(ticks),
+            Some(n) if ticks >= n && info.is_empty() => open = None,
+            Some(_) => {}
+        }
+    }
+    open.is_none()
+}
+
+/// Like [`extract_code`], for content that has fences of its own. The outer
+/// block then ends at the *last* fence able to close it: stopping at the first
+/// bare ``` would cut a Markdown file off at its first code sample.
+fn extract_fenced_document(raw: &str, original: &str) -> String {
+    let text = strip_think(raw);
+    let lines: Vec<&str> = text.lines().collect();
+    // Some models skip the outer fence and return the document as it is.
+    let first = |s: &str| {
+        s.lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(str::to_string)
+    };
+    let unfenced = first(&text)
+        .is_some_and(|l| first(original).as_ref() == Some(&l) && parse_fence(&l).is_none());
+    let open = lines
+        .iter()
+        .enumerate()
+        .find_map(|(i, l)| parse_fence(l).map(|(ticks, _)| (i, ticks)));
+    let (false, Some((open_idx, ticks))) = (unfenced, open) else {
+        return text.trim_matches(['\r', '\n']).to_string();
+    };
+    let close = lines
+        .iter()
+        .enumerate()
+        .skip(open_idx + 1)
+        .rfind(|(_, l)| parse_fence(l).is_some_and(|(n, info)| n >= ticks && info.is_empty()))
+        .map_or(lines.len(), |(i, _)| i);
+    lines[open_idx + 1..close].join("\n")
+}
+
+fn extract_file_code(raw: &str, original: &str, fenced: bool) -> String {
+    if fenced {
+        extract_fenced_document(raw, original)
+    } else {
+        extract_code(raw)
+    }
 }
 
 /// Extract model output from the first complete fenced code block, tracking
@@ -390,7 +480,14 @@ pub fn validate_edit_selectors(
     lines: Option<&str>,
     regex: Option<&str>,
     symbol: Option<&str>,
+    patch: bool,
 ) -> Result<()> {
+    if patch && (lines.is_some() || regex.is_some() || symbol.is_some()) {
+        return Err(UsageError::new(
+            "`patch` edits the whole file; do not combine it with `lines`, `regex`, or `symbol`",
+        )
+        .into());
+    }
     if usize::from(lines.is_some()) + usize::from(regex.is_some()) + usize::from(symbol.is_some())
         > 1
     {
@@ -445,7 +542,7 @@ pub fn resolve_edit_range_for_path(
     regex: Option<&str>,
     symbol: Option<&str>,
 ) -> Result<Option<LineRange>> {
-    validate_edit_selectors(lines, regex, symbol)?;
+    validate_edit_selectors(lines, regex, symbol, false)?;
     if let Some(spec) = lines {
         return Ok(Some(
             spec.parse::<LineRange>()
@@ -1032,10 +1129,21 @@ pub(crate) fn error_meta(err: &anyhow::Error) -> Option<&Meta> {
     err.downcast_ref::<TaskError>().map(|e| &e.meta)
 }
 
+/// The most completion tokens a request asks for unless told otherwise.
+const MAX_COMPLETION_TOKENS: u32 = 32_000;
+/// A patch holds only what changes; one longer than this is a rewrite.
+const MAX_PATCH_TOKENS: u32 = 8_192;
+
+/// Whether rewriting `original` as a whole needs more than one answer can hold.
+fn too_long_to_rewrite(original: &str) -> bool {
+    // Same estimate as `completion_budget`, without the room to grow.
+    original.len() as f64 / 3.5 > f64::from(MAX_COMPLETION_TOKENS)
+}
+
 fn completion_budget(input: &str, floor: u32) -> u32 {
     // ~3.5 chars/token, plus headroom for growth; capped to something servers accept.
     let est = (input.len() as f64 / 3.5 * 1.5) as u32 + 256;
-    est.clamp(floor, 32_000)
+    est.clamp(floor, MAX_COMPLETION_TOKENS)
 }
 
 // ---------------------------------------------------------------- gen
@@ -1325,8 +1433,9 @@ pub(crate) fn prepare_gen_with_context(
     context: &[(&str, &str)],
 ) -> (Vec<Message>, ChatOptions) {
     let mut user = String::new();
+    let fence = fence_around(context.iter().map(|(_, b)| *b));
     for (path, body) in context {
-        user.push_str(&format!("File `{path}`:\n```\n{body}\n```\n\n"));
+        user.push_str(&format!("File `{path}`:\n{fence}\n{body}\n{fence}\n\n"));
     }
     user.push_str(&req.prompt);
     if req.code_only {
@@ -1536,6 +1645,9 @@ pub struct EditRequest<'a> {
     pub max_tokens: Option<u32>,
     /// Bypass post-merge safety guards (placeholder markers, truncation, dropped imports).
     pub skip_safety_guards: bool,
+    /// Ask for SEARCH/REPLACE blocks instead of the whole file. Files too long
+    /// to rewrite in one answer are patched either way.
+    pub patch: bool,
 }
 
 const GUARD_HINT: &str =
@@ -1631,6 +1743,14 @@ fn check_edit_guards(req: &EditRequest<'_>, new_content: &str) -> Result<()> {
             "{display}: edit safety guard (placeholder marker) rejected output introducing `{marker}`; {GUARD_HINT}"
         );
     }
+    if may_contain_fences(req.path, req.original)
+        && fences_balanced(req.original)
+        && !fences_balanced(new_content)
+    {
+        bail!(
+            "{display}: edit safety guard (unclosed code block) rejected output that leaves a ``` block open; {GUARD_HINT}"
+        );
+    }
     if req.range.is_some() {
         return Ok(());
     }
@@ -1671,11 +1791,22 @@ pub struct EditOutcome {
     pub meta: Meta,
 }
 
-fn context_block(context: &[(&str, &str)]) -> String {
+/// The fence for every section of an edit or fill prompt.
+fn prompt_fence(context: &[(&str, &str)], original: &str, fenced: bool) -> String {
+    let bodies = context.iter().map(|(_, b)| *b);
+    let fence = fence_around(bodies.chain(std::iter::once(original)));
+    if fenced && fence.len() < 4 {
+        "`".repeat(4)
+    } else {
+        fence
+    }
+}
+
+fn context_block(context: &[(&str, &str)], fence: &str) -> String {
     let mut s = String::new();
     for (path, body) in context {
         s.push_str(&format!(
-            "Reference file `{path}` (read-only):\n```\n{body}\n```\n\n"
+            "Reference file `{path}` (read-only):\n{fence}\n{body}\n{fence}\n\n"
         ));
     }
     s
@@ -1689,6 +1820,10 @@ pub struct PreparedEdit<'a> {
     pub opts: ChatOptions,
     pub range: Option<LineRange>,
     splice: Option<Splice<'a>>,
+    /// The answer may hold Markdown fences of its own.
+    fenced: bool,
+    /// The answer is a list of SEARCH/REPLACE blocks.
+    pub patch: bool,
 }
 
 pub fn prepare_edit<'a>(req: &EditRequest<'a>) -> Result<PreparedEdit<'a>> {
@@ -1706,12 +1841,25 @@ pub(crate) fn prepare_edit_with_context<'a>(
 ) -> Result<PreparedEdit<'a>> {
     let display = req.path.display().to_string();
     let lang = fence_lang(req.path);
-    let ctx = context_block(context);
+    let fenced = may_contain_fences(req.path, req.original);
+    let fence = prompt_fence(context, req.original, fenced);
+    let ctx = context_block(context, &fence);
 
-    let (user, splice, budget): (String, Option<Splice<'a>>, u32) = match req.range {
+    let patch = req.range.is_none() && (req.patch || too_long_to_rewrite(req.original));
+    let (mut user, splice, budget): (String, Option<Splice<'a>>, u32) = match req.range {
+        None if patch => (
+            format!(
+                "{ctx}File `{display}`:\n{fence}{lang}\n{}\n{fence}\n\nInstruction: {}\n\n{}",
+                req.original.trim_end_matches(['\r', '\n']),
+                req.instruction,
+                patch::RULES
+            ),
+            None,
+            completion_budget(req.original, 1024).min(MAX_PATCH_TOKENS),
+        ),
         None => (
             format!(
-                "{ctx}File `{display}`:\n```{lang}\n{}\n```\n\nInstruction: {}\n\n\
+                "{ctx}File `{display}`:\n{fence}{lang}\n{}\n{fence}\n\nInstruction: {}\n\n\
                  Return the entire updated file.",
                 req.original.trim_end_matches(['\r', '\n']),
                 req.instruction
@@ -1735,9 +1883,9 @@ pub(crate) fn prepare_edit_with_context<'a>(
             let budget = completion_budget(&region, 1024);
             (
                 format!(
-                    "{ctx}File `{display}`, code before the region:\n```{lang}\n{}\n```\n\n\
-                     REGION to rewrite (lines {}-{}):\n```{lang}\n{region}\n```\n\n\
-                     Code after the region:\n```{lang}\n{}\n```\n\nInstruction: {}\n\n\
+                    "{ctx}File `{display}`, code before the region:\n{fence}{lang}\n{}\n{fence}\n\n\
+                     REGION to rewrite (lines {}-{}):\n{fence}{lang}\n{region}\n{fence}\n\n\
+                     Code after the region:\n{fence}{lang}\n{}\n{fence}\n\nInstruction: {}\n\n\
                      Return only the rewritten REGION.",
                     before.join("\n"),
                     r.start,
@@ -1751,18 +1899,27 @@ pub(crate) fn prepare_edit_with_context<'a>(
         }
     };
 
+    if fenced && !patch {
+        user.push_str(&answer_fence_rule(&fence));
+    }
     let opts = ChatOptions {
         max_tokens: Some(req.max_tokens.unwrap_or(budget)),
         temperature: Some(req.temperature.unwrap_or(0.0)),
         ..Default::default()
     };
-    let system = compose_system(Some(EDIT_SYSTEM), req.instructions, req.system)
-        .expect("EDIT_SYSTEM is always present");
+    let system = compose_system(
+        Some(if patch { PATCH_SYSTEM } else { EDIT_SYSTEM }),
+        req.instructions,
+        req.system,
+    )
+    .expect("the base system prompt is always present");
     Ok(PreparedEdit {
         messages: vec![Message::system(system), Message::user(user)],
         opts,
         range: req.range,
         splice,
+        fenced,
+        patch,
     })
 }
 
@@ -1782,6 +1939,9 @@ pub(crate) async fn edit_with_context(
 ) -> Result<EditOutcome> {
     let display = req.path.display().to_string();
     let prepared = prepare_edit_with_context(req, context)?;
+    if prepared.patch {
+        return patch_edit(client, req, prepared).await;
+    }
     let c = client.chat(&prepared.messages, &prepared.opts).await?;
     let meta = Meta::from(&c);
     if c.truncated() {
@@ -1791,7 +1951,14 @@ pub(crate) async fn edit_with_context(
         )
         .into());
     }
-    let body = extract_code(&c.text);
+    let region = match &prepared.splice {
+        None => req.original.to_string(),
+        Some((before, after)) => {
+            let lines: Vec<&str> = req.original.lines().collect();
+            lines[before.len()..lines.len() - after.len()].join("\n")
+        }
+    };
+    let body = extract_file_code(&c.text, &region, prepared.fenced);
     if body.trim().is_empty() && !req.original.trim().is_empty() && prepared.splice.is_none() {
         return Err(TaskError::new(
             format!("{display}: model returned an empty file; refusing to apply"),
@@ -1818,6 +1985,77 @@ pub(crate) async fn edit_with_context(
         }
     }
     Ok(EditOutcome { new_content, meta })
+}
+
+/// Apply a SEARCH/REPLACE answer. A block that does not fit the file gets one
+/// more try, with the reason, before the edit fails.
+async fn patch_edit(
+    client: &Client,
+    req: &EditRequest<'_>,
+    prepared: PreparedEdit<'_>,
+) -> Result<EditOutcome> {
+    let display = req.path.display();
+    let mut messages = prepared.messages;
+    let mut completions: Vec<Completion> = Vec::new();
+    loop {
+        let c = match client.chat(&messages, &prepared.opts).await {
+            Ok(c) => c,
+            Err(e) if completions.is_empty() => return Err(e.into()),
+            Err(e) => {
+                return Err(TaskError::new(format!("{e:#}"), aggregate_meta(&completions)).into())
+            }
+        };
+        let answer = strip_think(&c.text);
+        let truncated = c.truncated();
+        completions.push(c);
+        if truncated {
+            return Err(TaskError::truncated(
+                format!("{display}: model output was cut off (finish_reason=length); file left untouched. Raise --max-tokens, or narrow the edit with --lines, --regex, or --symbol."),
+                aggregate_meta(&completions),
+            )
+            .into());
+        }
+        let applied = patch::parse(&answer).and_then(|blocks| {
+            if blocks.is_empty() {
+                Ok(None)
+            } else {
+                patch::apply(req.original, &blocks).map(Some)
+            }
+        });
+        let meta = aggregate_meta(&completions);
+        match applied {
+            Ok(None) => {
+                return Ok(EditOutcome {
+                    new_content: req.original.to_string(),
+                    meta,
+                })
+            }
+            Ok(Some(text)) => {
+                let eol = detect_line_ending(req.original);
+                let new_content =
+                    match_trailing_newline(req.original, normalize_line_endings(&text, eol));
+                if !req.skip_safety_guards {
+                    if let Err(e) = check_edit_guards(req, &new_content) {
+                        return Err(TaskError::new(format!("{e:#}"), meta).into());
+                    }
+                }
+                return Ok(EditOutcome { new_content, meta });
+            }
+            Err(e) if completions.len() == 1 => {
+                messages.push(Message::assistant(answer));
+                messages.push(Message::user(format!(
+                    "That could not be applied: {e}. Send all the blocks again, corrected."
+                )));
+            }
+            Err(e) => {
+                return Err(TaskError::new(
+                    format!("{display}: could not apply the model's patch: {e}; file left untouched. Try --lines, --regex, or --symbol."),
+                    meta,
+                )
+                .into())
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- fill
@@ -1853,6 +2091,7 @@ pub struct PreparedFillHole {
 pub struct PreparedFill<'a> {
     pub holes: Vec<PreparedFillHole>,
     lines: Vec<&'a str>,
+    fenced: bool,
 }
 
 pub fn prepare_fill<'a>(req: &FillRequest<'a>) -> Result<PreparedFill<'a>> {
@@ -1882,7 +2121,9 @@ pub(crate) fn prepare_fill_with_context<'a>(
     }
 
     let lang = fence_lang(req.path);
-    let ctx = context_block(context);
+    let fenced = may_contain_fences(req.path, req.original);
+    let fence = prompt_fence(context, req.original, fenced);
+    let ctx = context_block(context, &fence);
     let mut holes = Vec::with_capacity(hits.len());
     let system = compose_system(Some(FILL_SYSTEM), req.instructions, req.system)
         .expect("FILL_SYSTEM is always present");
@@ -1914,13 +2155,16 @@ pub(crate) fn prepare_fill_with_context<'a>(
         let prefix = lines[..idx].join("\n");
         let suffix = lines[idx + 1..].join("\n");
         let mut user = format!(
-            "{ctx}File `{display}`.\n\nCode BEFORE the hole:\n```{lang}\n{prefix}\n```\n\n\
-             Code AFTER the hole:\n```{lang}\n{suffix}\n```\n\n\
+            "{ctx}File `{display}`.\n\nCode BEFORE the hole:\n{fence}{lang}\n{prefix}\n{fence}\n\n\
+             Code AFTER the hole:\n{fence}{lang}\n{suffix}\n{fence}\n\n\
              The hole is at indentation {:?}.",
             indent
         );
         if let Some(h) = hint {
             user.push_str(&format!("\nWhat belongs in the hole: {h}"));
+        }
+        if fenced {
+            user.push_str(&answer_fence_rule(&fence));
         }
         let opts = ChatOptions {
             max_tokens: Some(req.max_tokens.unwrap_or(2048)),
@@ -1935,7 +2179,11 @@ pub(crate) fn prepare_fill_with_context<'a>(
             idx,
         });
     }
-    Ok(PreparedFill { holes, lines })
+    Ok(PreparedFill {
+        holes,
+        lines,
+        fenced,
+    })
 }
 
 fn aggregate_meta(completions: &[Completion]) -> Meta {
@@ -2009,6 +2257,7 @@ pub(crate) async fn fill_with_context(
     let hole_results =
         crate::ops::run_unordered_in_order(0..prepared.holes.len(), concurrency, |i| {
             let hole = &prepared.holes[i];
+            let fenced = prepared.fenced;
             let display = &display;
             let permits = permits.clone();
             async move {
@@ -2049,7 +2298,7 @@ pub(crate) async fn fill_with_context(
                         source: None,
                     };
                 }
-                let filled = extract_code(&c.text);
+                let filled = extract_file_code(&c.text, "", fenced);
                 if filled.trim().is_empty() {
                     return HoleResult {
                         completion: Some(c),
@@ -2359,6 +2608,38 @@ mod tests {
     }
 
     #[test]
+    fn fenced_documents_end_at_the_last_closing_fence() {
+        let doc = "# T\n\n```\na\n```\n\n```sh\nb\n```\nend";
+        let orig = "# Old\n\n```\na\n```\n";
+        for ticks in ["```", "````"] {
+            let raw = format!("Here you go:\n{ticks}md\n{doc}\n{ticks}\nDone.");
+            assert_eq!(extract_fenced_document(&raw, orig), doc);
+        }
+        // No outer fence at all: the document is the answer.
+        assert_eq!(extract_fenced_document(doc, "# T\nold"), doc);
+        // A region that opens a block it does not close (fence split by --lines).
+        assert_eq!(
+            extract_fenced_document("````\n```sh\nls\n````", "```sh\nold"),
+            "```sh\nls"
+        );
+    }
+
+    #[test]
+    fn fences_grow_past_the_content_and_stay_at_three_for_code() {
+        assert_eq!(fence_around(["fn a() {}", "x"]), "```");
+        assert_eq!(fence_around(["a\n````md\n````"]), "`````");
+        assert_eq!(prompt_fence(&[], "no fences yet", true), "````");
+        assert!(may_contain_fences(Path::new("README.md"), "plain"));
+        assert!(may_contain_fences(
+            Path::new("a.py"),
+            "\"\"\"\n```\nx\n```\n\"\"\""
+        ));
+        assert!(!may_contain_fences(Path::new("a.rs"), "/// ```\nfn a() {}"));
+        assert!(fences_balanced("```\na\n```\n````\n```\n````"));
+        assert!(!fences_balanced("```\na\n```\n```sh\nb"));
+    }
+
+    #[test]
     fn extract_code_stops_at_first_complete_fence() {
         let raw = "Here:\n```rust\nfn first() {}\n```\nExample:\n```sh\ncargo test\n```";
         assert_eq!(extract_code(raw), "fn first() {}");
@@ -2397,6 +2678,7 @@ mod tests {
                 temperature: None,
                 max_tokens: None,
                 skip_safety_guards: false,
+                patch: false,
             },
         )
         .await
@@ -2425,6 +2707,7 @@ mod tests {
                 temperature: None,
                 max_tokens: None,
                 skip_safety_guards: false,
+                patch: false,
             },
         )
         .await
@@ -2707,10 +2990,10 @@ class Loader:
 
     #[test]
     fn validate_edit_selectors_allows_zero_or_one_and_rejects_conflicts() {
-        assert!(validate_edit_selectors(None, None, None).is_ok());
-        assert!(validate_edit_selectors(Some("1:2"), None, None).is_ok());
-        assert!(validate_edit_selectors(None, Some("foo"), None).is_ok());
-        assert!(validate_edit_selectors(None, None, Some("bar")).is_ok());
+        assert!(validate_edit_selectors(None, None, None, false).is_ok());
+        assert!(validate_edit_selectors(Some("1:2"), None, None, false).is_ok());
+        assert!(validate_edit_selectors(None, Some("foo"), None, false).is_ok());
+        assert!(validate_edit_selectors(None, None, Some("bar"), false).is_ok());
 
         for (lines, regex, symbol) in [
             (Some("1:2"), Some("foo"), None),
@@ -2718,7 +3001,7 @@ class Loader:
             (None, Some("foo"), Some("bar")),
             (Some("1:2"), Some("foo"), Some("bar")),
         ] {
-            let err = validate_edit_selectors(lines, regex, symbol).unwrap_err();
+            let err = validate_edit_selectors(lines, regex, symbol, false).unwrap_err();
             assert!(err.chain().any(|c| c.is::<UsageError>()));
             assert_eq!(
                 err.to_string(),
@@ -2735,7 +3018,7 @@ class Loader:
             (None, None, Some(""), "symbol name cannot be empty"),
             (None, None, Some("   "), "symbol name cannot be empty"),
         ] {
-            let err = validate_edit_selectors(lines, regex, symbol).unwrap_err();
+            let err = validate_edit_selectors(lines, regex, symbol, false).unwrap_err();
             assert!(
                 err.chain().any(|c| c.is::<UsageError>()),
                 "expected UsageError for ({lines:?}, {regex:?}, {symbol:?}), got: {err:#}"
@@ -3371,6 +3654,7 @@ export function target() {
             temperature: None,
             max_tokens: None,
             skip_safety_guards,
+            patch: false,
         }
     }
 
@@ -3905,6 +4189,7 @@ export function target() {
             temperature: None,
             max_tokens: None,
             skip_safety_guards: false,
+            patch: false,
         })
         .unwrap();
         assert_eq!(base_edit.messages[0].content, EDIT_SYSTEM);
@@ -3920,6 +4205,7 @@ export function target() {
             temperature: None,
             max_tokens: None,
             skip_safety_guards: false,
+            patch: false,
         })
         .unwrap();
         assert_eq!(

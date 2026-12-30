@@ -734,7 +734,13 @@ fn acquire_store_lock_blocking(dir: &Path) -> Result<StoreLock> {
                 let _ = writeln!(file, "{}", std::process::id());
                 return Ok(StoreLock { path: lock_path });
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // While the previous holder's file is being deleted, Windows
+            // answers "access denied" rather than "already exists".
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    || (e.kind() == std::io::ErrorKind::PermissionDenied
+                        && Instant::now() < deadline) =>
+            {
                 let is_stale = fs::metadata(&lock_path)
                     .and_then(|meta| meta.modified())
                     .ok()
