@@ -161,6 +161,7 @@ enum Command {
         /// Enforce structured JSON output matching a JSON Schema (file path or inline JSON object).
         #[arg(long, value_name = "SCHEMA_OR_FILE", conflicts_with_all = ["code", "stream"])]
         schema: Option<String>,
+        /// Maximum completion tokens.
         #[arg(long)]
         max_tokens: Option<u32>,
         /// Print text as it arrives (SSE). Not combinable with --code, --schema, --json, --output, or --dry-run.
@@ -263,6 +264,9 @@ enum Command {
         /// Bypass post-merge edit safety guards (placeholder markers, truncation, dropped imports).
         #[arg(long)]
         no_edit_guards: bool,
+        /// Have the model return only the changed lines instead of the whole file. Cheaper and faster on long files; automatic above roughly 110 KB.
+        #[arg(long, conflicts_with_all = ["lines", "regex", "symbol"])]
+        patch: bool,
         #[command(flatten)]
         apply: ApplyArgs,
     },
@@ -297,6 +301,7 @@ enum Command {
         /// Skip project and global config instructions for this call.
         #[arg(long)]
         no_instructions: bool,
+        /// Maximum completion tokens per hole.
         #[arg(long)]
         max_tokens: Option<u32>,
         /// Poll files, directories, or globs for saves containing the fill marker and run fills automatically (incompatible with --confirm).
@@ -541,6 +546,9 @@ struct ApplyArgs {
         value_parser = clap::value_parser!(u32).range(0..=ops::MAX_VERIFY_RETRIES as i64)
     )]
     verify_retries: u32,
+    /// When --verify fails, revert only the files that make it fail and keep the rest (exit 4). Re-runs the command up to 12 times to find them.
+    #[arg(long)]
+    keep_passing: bool,
     /// Refuse to write if any target file has uncommitted or untracked git changes.
     #[arg(long)]
     require_clean_git: bool,
@@ -586,6 +594,7 @@ impl ApplyArgs {
             verify: self.verify,
             verify_timeout: Some(self.timeout.verify_timeout),
             verify_retries: self.verify_retries,
+            keep_passing: self.keep_passing,
         }
     }
 }
@@ -914,7 +923,13 @@ fn format_verify_retry_suffix(v: &VerifyReport) -> String {
 fn write_verify_status(verify: Option<&VerifyReport>, quiet: bool, stderr: &mut impl Write) {
     if let Some(v) = verify {
         let retry_suffix = format_verify_retry_suffix(v);
-        if v.passed {
+        if let Some(k) = v.kept_passing.as_ref().filter(|_| v.passed) {
+            let _ = writeln!(
+                stderr,
+                "mercury: verify FAILED with every edit applied ({}); kept {} file(s), reverted {} ({} extra check run(s)){retry_suffix}:\n{}",
+                v.command, k.kept, k.reverted, k.verify_runs, k.failure_tail
+            );
+        } else if v.passed {
             if !quiet {
                 let _ = writeln!(
                     stderr,
@@ -2430,6 +2445,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             no_instructions,
             max_tokens,
             no_edit_guards,
+            patch,
             apply,
         } => {
             let stdin_target = has_stdin_target(&files);
@@ -2472,7 +2488,12 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     ));
                 }
             };
-            tasks::validate_edit_selectors(lines.as_deref(), regex.as_deref(), symbol.as_deref())?;
+            tasks::validate_edit_selectors(
+                lines.as_deref(),
+                regex.as_deref(),
+                symbol.as_deref(),
+                patch,
+            )?;
             let task = FileTask::Edit {
                 instruction,
                 lines: lines.clone(),
@@ -2481,6 +2502,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 system,
                 no_instructions,
                 skip_safety_guards: no_edit_guards,
+                patch,
             };
             let ctx_files = ops::read_context_with_options(
                 &context,
@@ -3501,6 +3523,7 @@ async fn run_file_jobs(
     let commit_detail = jobs.first().and_then(|j| match &j.task {
         FileTask::Edit { instruction, .. } => Some(instruction.clone()),
         FileTask::Fill { hint, .. } => hint.clone(),
+        FileTask::Gen { prompt, .. } => Some(prompt.clone()),
     });
     let record_undo = !apply.no_undo && ctx.cfg.undo;
     let verify = apply.into_verify_options();
@@ -3612,6 +3635,7 @@ async fn run_fill_watch(
     let commit_detail = match &task {
         FileTask::Edit { instruction, .. } => Some(instruction.clone()),
         FileTask::Fill { hint, .. } => hint.clone(),
+        FileTask::Gen { prompt, .. } => Some(prompt.clone()),
     };
     let record_undo = !apply.no_undo && ctx.cfg.undo;
     let verify = apply.into_verify_options();
@@ -5141,6 +5165,13 @@ fn check_usage(
         {
             "--verify-retries requires --verify"
         }
+        Command::Edit { apply, .. }
+        | Command::Fill { apply, .. }
+        | Command::Batch { apply, .. }
+            if apply.keep_passing && apply.verify.is_none() =>
+        {
+            "--keep-passing requires --verify"
+        }
         Command::Batch { file, .. }
             if file.as_ref().is_none_or(|p| p.as_os_str() == "-") && stdin_is_terminal =>
         {
@@ -5414,6 +5445,7 @@ mod tests {
             confirm: false,
             verify: None,
             verify_retries: 0,
+            keep_passing: false,
             require_clean_git: false,
             auto_commit: false,
             no_auto_commit: false,
@@ -5663,6 +5695,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            patch: false,
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
@@ -5776,6 +5809,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            patch: false,
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
@@ -5815,6 +5849,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            patch: false,
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
@@ -5903,6 +5938,7 @@ mod tests {
             retries_used: None,
             stop_reason: None,
             repair_errors: Vec::new(),
+            kept_passing: None,
         }
     }
 
@@ -6879,6 +6915,7 @@ mod tests {
                 no_instructions: false,
                 max_tokens: None,
                 no_edit_guards: false,
+                patch: false,
                 apply: dummy_apply(),
             };
             for is_tty in [true, false] {
@@ -7198,6 +7235,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            patch: false,
             apply: confirm_apply.clone(),
         };
         let fill_cmd = Command::Fill {
@@ -7278,6 +7316,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            patch: false,
             apply: confirm_apply.clone(),
         };
         for tty in [false, true] {
@@ -7314,6 +7353,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            patch: false,
             apply: confirm_apply.clone(),
         };
         let fill_stdin_target = Command::Fill {
@@ -7550,11 +7590,13 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            patch: false,
             apply: ApplyArgs {
                 write,
                 confirm: false,
                 verify: verify.map(str::to_string),
                 verify_retries: 0,
+                keep_passing: false,
                 require_clean_git: false,
                 auto_commit: false,
                 no_auto_commit: false,
@@ -7587,6 +7629,7 @@ mod tests {
                 confirm: false,
                 verify: verify.map(str::to_string),
                 verify_retries: 0,
+                keep_passing: false,
                 require_clean_git: false,
                 auto_commit: false,
                 no_auto_commit: false,
@@ -7979,6 +8022,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            patch: false,
             apply: confirm_apply,
         };
         assert_eq!(
@@ -8009,6 +8053,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            patch: false,
             apply: dummy_apply(),
         };
         assert_eq!(

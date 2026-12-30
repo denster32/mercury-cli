@@ -52,6 +52,8 @@ enum RawJob {
         overrides: ExecOverrides,
         #[serde(default)]
         skip_safety_guards: bool,
+        #[serde(default)]
+        patch: bool,
     },
     Fill {
         #[serde(default)]
@@ -75,6 +77,8 @@ enum RawJob {
         #[serde(default)]
         id: Option<Value>,
         prompt: String,
+        #[serde(default)]
+        file: Option<PathBuf>,
         #[serde(default)]
         system: Option<String>,
         #[serde(default)]
@@ -106,6 +110,7 @@ pub(crate) const EDIT_JOB_KEYS: &[&str] = &[
     "system",
     "no_instructions",
     "skip_safety_guards",
+    "patch",
 ];
 
 pub(crate) const FILL_JOB_KEYS: &[&str] = &[
@@ -125,6 +130,7 @@ pub(crate) const GEN_JOB_KEYS: &[&str] = &[
     "op",
     "id",
     "prompt",
+    "file",
     "system",
     "no_instructions",
     "code",
@@ -326,13 +332,19 @@ async fn parse_job_value(
             no_instructions,
             overrides,
             skip_safety_guards,
+            patch,
         } => {
             validate_job_overrides(&overrides)?;
             if instruction.trim().is_empty() {
                 return Err(UsageError::new(format!("{label}: empty instruction")).into());
             }
-            tasks::validate_edit_selectors(lines.as_deref(), regex.as_deref(), symbol.as_deref())
-                .map_err(|e| UsageError::new(format!("{label}: {e}")))?;
+            tasks::validate_edit_selectors(
+                lines.as_deref(),
+                regex.as_deref(),
+                symbol.as_deref(),
+                patch,
+            )
+            .map_err(|e| UsageError::new(format!("{label}: {e}")))?;
             ops::validate_context_globs(
                 &context,
                 ops::ContextOptions {
@@ -353,6 +365,7 @@ async fn parse_job_value(
                         system,
                         no_instructions,
                         skip_safety_guards,
+                        patch,
                     },
                 },
                 context,
@@ -417,6 +430,7 @@ async fn parse_job_value(
         RawJob::Gen {
             id,
             prompt,
+            file,
             system,
             no_instructions,
             code,
@@ -451,6 +465,33 @@ async fn parse_job_value(
                 },
             )
             .map_err(|e| UsageError::new(format!("{label}: {e:#}")))?;
+            if let Some(path) = file {
+                ops::validate_output_path(&path)
+                    .map_err(|e| UsageError::new(format!("{label}: {e:#}")))?;
+                return Ok(Job::File {
+                    id: id.unwrap_or_else(default_id),
+                    job: FileJob {
+                        path,
+                        task: FileTask::Gen {
+                            prompt,
+                            code,
+                            schema,
+                            system,
+                            no_instructions,
+                        },
+                    },
+                    context,
+                    include_ignored,
+                    allow_urls,
+                    max_tokens: overrides.max_tokens,
+                    temperature: overrides.temperature,
+                    profile: overrides.profile,
+                    provider: overrides.provider,
+                    model: overrides.model,
+                    max_cost: overrides.max_cost,
+                    raw_line,
+                });
+            }
             Job::Gen {
                 id: id.unwrap_or_else(default_id),
                 req: GenRequest {
@@ -883,7 +924,7 @@ pub(crate) async fn run_with_report_and_normalized(
     .await
 }
 
-async fn run_with_report_and_normalized_with_progress<P>(
+pub(crate) async fn run_with_report_and_normalized_with_progress<P>(
     client: &Client,
     jobs: Vec<Job>,
     opts: &RunOptions,
@@ -1770,6 +1811,7 @@ mod tests {
                         system: None,
                         no_instructions: false,
                         skip_safety_guards: false,
+                        patch: false,
                     },
                 },
                 context: Vec::new(),
@@ -2015,6 +2057,7 @@ mod tests {
                 job: FileJob {
                     task: FileTask::Edit {
                         skip_safety_guards: false,
+                        patch: false,
                         ..
                     },
                     ..
@@ -2028,6 +2071,7 @@ mod tests {
                 job: FileJob {
                     task: FileTask::Edit {
                         skip_safety_guards: true,
+                        patch: false,
                         ..
                     },
                     ..
@@ -2073,6 +2117,7 @@ mod tests {
                     no_instructions: false,
                     overrides: overrides.clone(),
                     skip_safety_guards: true,
+                    patch: false,
                 },
                 EDIT_JOB_KEYS,
             ),
@@ -2094,6 +2139,7 @@ mod tests {
             (
                 "gen",
                 RawJob::Gen {
+                    file: None,
                     id: Some(json!("g1")),
                     prompt: "hi".into(),
                     system: Some("sys".into()),
@@ -2629,6 +2675,7 @@ mod tests {
                 retries_used: None,
                 stop_reason: None,
                 repair_errors: vec![],
+                kept_passing: None,
             }),
             undo_saved: false,
             commit: None,
@@ -2656,6 +2703,7 @@ mod tests {
                 retries_used: None,
                 stop_reason: None,
                 repair_errors: vec![],
+                kept_passing: None,
             }),
             undo_saved: false,
             commit: None,

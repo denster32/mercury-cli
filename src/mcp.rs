@@ -18,8 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{
-    mpsc, Mutex, Notify, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock,
-    Semaphore,
+    mpsc, watch, Mutex, Notify, OwnedMutexGuard, OwnedRwLockWriteGuard, RwLock, Semaphore,
 };
 use tokio::task::JoinSet;
 
@@ -266,14 +265,12 @@ impl ClientResolver for ReloadingClientResolver {
 #[cfg(test)]
 type PathNormalizer = Arc<dyn Fn(&std::path::Path) -> PathBuf + Send + Sync>;
 
-/// Coordinates concurrent mutating MCP tool calls within a single `mercury mcp`
-/// server process:
-/// - Calls with `verify` hold an exclusive workspace write lock across read,
-///   model call, write, verify, and rollback.
-/// - Mutating calls without `verify` hold a shared workspace read lock plus
-///   per-path mutexes acquired in sorted canonical path order.
-/// - Read-only calls (`mercury_generate`, dry-run edits/fills/batches) bypass
-///   these locks entirely.
+/// Coordinates concurrent writing tool calls within one `mercury mcp` process.
+///
+/// A call holds a mutex per target file from reading it to writing it, so two
+/// edits of one file queue up. The workspace lock is only taken after the model
+/// has answered (see `commit_gate`), so calls on different files wait for the
+/// model side by side even when each runs its own `verify`.
 #[derive(Default)]
 struct WorkspaceLocks {
     workspace: Arc<RwLock<()>>,
@@ -282,14 +279,9 @@ struct WorkspaceLocks {
     normalizer: Option<PathNormalizer>,
 }
 
-enum LockGuard {
-    Verify(#[allow(dead_code)] OwnedRwLockWriteGuard<()>),
-    Write {
-        // Drop per-path guards before releasing the shared workspace guard.
-        _paths: Vec<OwnedMutexGuard<()>>,
-        _workspace: OwnedRwLockReadGuard<()>,
-    },
-}
+/// Per-path guards held for a whole write call, from reading the files to
+/// writing them, plus the normalized form of each requested path.
+type PathGuards = (Option<Vec<OwnedMutexGuard<()>>>, Option<Vec<PathBuf>>);
 
 impl WorkspaceLocks {
     #[cfg(test)]
@@ -309,31 +301,31 @@ impl WorkspaceLocks {
         ops::normalize_target_paths(paths).await
     }
 
-    async fn acquire_exclusive(&self) -> LockGuard {
-        let guard = Arc::clone(&self.workspace).write_owned().await;
-        LockGuard::Verify(guard)
+    async fn acquire_exclusive(&self) -> OwnedRwLockWriteGuard<()> {
+        Arc::clone(&self.workspace).write_owned().await
     }
 
-    async fn acquire(
-        &self,
-        verify: bool,
-        paths: &[PathBuf],
-    ) -> (Option<LockGuard>, Option<Vec<PathBuf>>) {
-        if verify {
-            return (Some(self.acquire_exclusive().await), None);
+    /// The lock a call takes once the model has answered, just for writing and
+    /// checking. Calls that run a shell check (or commit) get the workspace to
+    /// themselves; plain writes only wait for those.
+    fn commit_gate(&self, exclusive: bool) -> ops::CommitGate {
+        ops::CommitGate {
+            lock: Arc::clone(&self.workspace),
+            exclusive,
         }
+    }
+
+    async fn acquire(&self, paths: &[PathBuf]) -> PathGuards {
         if paths.is_empty() {
             return (None, None);
         }
 
-        // Offload blocking canonicalization before acquiring the workspace read lock so
-        // Tokio workers and waiting verify locks are never stalled by filesystem syscalls.
+        // Canonicalize off the async workers. Sorted order keeps two calls that
+        // want the same files from deadlocking.
         let normalized = self.normalize_paths(paths.to_vec()).await;
         let mut canonical = normalized.clone();
         canonical.sort();
         canonical.dedup();
-
-        let workspace = Arc::clone(&self.workspace).read_owned().await;
 
         let path_mutexes: Vec<Arc<Mutex<()>>> = {
             let mut map = self.paths.lock().unwrap_or_else(|e| e.into_inner());
@@ -357,17 +349,13 @@ impl WorkspaceLocks {
             guards.push(mutex.lock_owned().await);
         }
 
-        (
-            Some(LockGuard::Write {
-                _paths: guards,
-                _workspace: workspace,
-            }),
-            Some(normalized),
-        )
+        (Some(guards), Some(normalized))
     }
 }
 
-/// How much of each change a tool result carries back to the calling agent.
+/// How much of each change a tool result carries back to the calling agent. A
+/// file that did not exist before always gets line counts once it is written:
+/// repeating it would cost the caller what writing it by hand would have.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum DiffDetail {
@@ -379,14 +367,15 @@ enum DiffDetail {
 impl DiffDetail {
     /// Replace each entry's `diff` with line counts when only `stat` was asked for.
     fn apply(self, report: &mut Value) {
-        if self == Self::Full {
-            return;
-        }
         for list in ["files", "results"] {
             let Some(entries) = report.get_mut(list).and_then(Value::as_array_mut) else {
                 continue;
             };
             for entry in entries.iter_mut().filter_map(Value::as_object_mut) {
+                let is = |key: &str| entry.get(key) == Some(&Value::Bool(true));
+                if self == Self::Full && !(is("created") && is("written")) {
+                    continue;
+                }
                 if let Some(Value::String(diff)) = entry.remove("diff") {
                     let (added, removed) = tasks::diff_stats(&diff);
                     entry.insert("added".into(), added.into());
@@ -420,6 +409,8 @@ struct EditArgs {
     verify: VerifyOptions,
     #[serde(default)]
     skip_safety_guards: bool,
+    #[serde(default)]
+    patch: bool,
     #[serde(default)]
     require_clean_git: bool,
     #[serde(default)]
@@ -558,6 +549,7 @@ impl ToolArgs for EditArgs {
         "system",
         "no_instructions",
         "skip_safety_guards",
+        "patch",
         "require_clean_git",
         "auto_commit",
         "commit_message",
@@ -854,6 +846,32 @@ async fn run_progress_forwarder(
     }
 }
 
+type OnProgress = Box<dyn FnMut(ops::ProgressEvent) + Send>;
+
+impl ProgressEmitter {
+    /// One note per finished file or job. A client that does not read its
+    /// pipe loses notes rather than holding up the work.
+    fn into_job_callback(self) -> OnProgress {
+        Box::new(move |event| {
+            let failed = match event.failed {
+                0 => String::new(),
+                n => format!(" ({n} failed)"),
+            };
+            let note = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {
+                    "progressToken": self.token,
+                    "progress": event.completed,
+                    "total": event.total,
+                    "message": format!("{}{failed}", event.label),
+                }
+            });
+            let _ = self.stdout.tx.try_send(format!("{note}\n").into_bytes());
+        })
+    }
+}
+
 fn extract_progress_token(params: &Value) -> Option<Value> {
     params
         .get("_meta")
@@ -1039,6 +1057,7 @@ fn validate_commit_message(msg: Option<&str>) -> std::result::Result<(), McpErro
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_file_tool(
     client: &Client,
     base: &RunOptions,
@@ -1047,8 +1066,10 @@ async fn run_file_tool(
     files: Vec<PathBuf>,
     exec: FileToolExec<'_>,
     task: FileTask,
+    progress: Option<ProgressEmitter>,
 ) -> std::result::Result<(Value, bool), McpError> {
     validate_commit_message(exec.commit_message.as_deref())?;
+    exec.verify.validate().map_err(McpError::InvalidParams)?;
     let client = scope_call_client(client, exec.overrides)?;
     let dry_run = base.dry_run || exec.dry_run;
     let write = exec.verify.effective_write();
@@ -1067,9 +1088,7 @@ async fn run_file_tool(
     .await
     .map_err(classify_mcp_error)?;
     let (_guard, normalized_paths) = if write && !dry_run {
-        locks
-            .acquire(exec.verify.verify.is_some() || auto_commit, &files)
-            .await
+        locks.acquire(&files).await
     } else {
         (None, None)
     };
@@ -1081,6 +1100,7 @@ async fn run_file_tool(
     let (command_kind, commit_detail) = match &task {
         FileTask::Edit { instruction, .. } => ("edit", Some(instruction.clone())),
         FileTask::Fill { hint, .. } => ("fill", hint.clone()),
+        FileTask::Gen { prompt, .. } => ("gen", Some(prompt.clone())),
     };
     let jobs: Vec<FileJob> = files
         .into_iter()
@@ -1092,6 +1112,7 @@ async fn run_file_tool(
     let mut opts = base.with_overrides(exec.overrides, Some(exec.verify));
     opts.dry_run = dry_run;
     opts.context = context;
+    opts.commit_gate = Some(locks.commit_gate(exec.verify.verify.is_some() || auto_commit));
     opts.auto_commit = write && !dry_run && auto_commit;
     opts.commit_message = exec.commit_message;
     opts.commit_command = Some(command_kind.to_string());
@@ -1103,11 +1124,22 @@ async fn run_file_tool(
         &opts,
         normalized_paths.as_deref(),
         llm_permits.cloned(),
+        progress.map(ProgressEmitter::into_job_callback),
     )
     .await;
     let mut value = serde_json::to_value(&report).map_err(|e| McpError::ToolExecution(e.into()))?;
     exec.diff.apply(&mut value);
     Ok((value, report.ok))
+}
+
+/// Resolve the client for one call, tied to that call's own stop signal.
+fn resolve_for_call(
+    resolver: &dyn ClientResolver,
+    base: &RunOptions,
+) -> std::result::Result<ResolvedClient, McpError> {
+    let mut resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
+    resolved.base.shutdown = base.shutdown.clone();
+    Ok(resolved)
 }
 
 async fn call_tool(
@@ -1136,6 +1168,7 @@ async fn call_tool(
                 parsed.lines.as_deref(),
                 parsed.regex.as_deref(),
                 parsed.symbol.as_deref(),
+                parsed.patch,
             )
             .map_err(McpError::InvalidParams)?;
             tasks::validate_lines_target_count(parsed.lines.as_deref(), parsed.files.len())
@@ -1151,7 +1184,7 @@ async fn call_tool(
             .map_err(classify_mcp_error)?;
             tasks::validate_lines_target_count(parsed.lines.as_deref(), files.len())
                 .map_err(McpError::InvalidParams)?;
-            let resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
+            let resolved = resolve_for_call(resolver, base)?;
             let exec = FileToolExec {
                 context_files: &parsed.context_files,
                 include_ignored: parsed.include_ignored,
@@ -1172,6 +1205,7 @@ async fn call_tool(
                 system: parsed.system,
                 no_instructions: parsed.no_instructions,
                 skip_safety_guards: parsed.skip_safety_guards,
+                patch: parsed.patch,
             };
             run_file_tool(
                 &resolved.client,
@@ -1181,6 +1215,7 @@ async fn call_tool(
                 files,
                 exec,
                 task,
+                progress,
             )
             .await
         }
@@ -1224,7 +1259,7 @@ async fn call_tool(
             )
             .await
             .map_err(classify_mcp_error)?;
-            let resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
+            let resolved = resolve_for_call(resolver, base)?;
             let exec = FileToolExec {
                 context_files: &parsed.context_files,
                 include_ignored: parsed.include_ignored,
@@ -1251,6 +1286,7 @@ async fn call_tool(
                 files,
                 exec,
                 task,
+                progress,
             )
             .await
         }
@@ -1273,7 +1309,7 @@ async fn call_tool(
                 ),
                 None => None,
             };
-            let resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
+            let resolved = resolve_for_call(resolver, base)?;
             let client = scope_call_client(&resolved.client, &parsed.overrides)?;
             let base = &resolved.base;
             let dry_run = base.dry_run || parsed.dry_run;
@@ -1307,15 +1343,24 @@ async fn call_tool(
                     .map_err(McpError::ToolExecution)?;
                 return Ok((val, true));
             }
-            let _permit = match llm_permits {
-                Some(sem) => Some(sem.acquire().await.expect("semaphore open")),
-                None => None,
+            let answer = async {
+                let _permit = match llm_permits {
+                    Some(sem) => Some(sem.acquire().await.expect("semaphore open")),
+                    None => None,
+                };
+                match progress {
+                    Some(emitter) => generate_with_progress(&client, &req, emitter).await,
+                    None => tasks::generate(&client, &req).await,
+                }
             };
-            let res = match progress {
-                Some(emitter) => generate_with_progress(&client, &req, emitter).await,
-                None => tasks::generate(&client, &req).await,
+            let mut stop = base.shutdown.clone();
+            let res = tokio::select! {
+                biased;
+                sig = ops::wait_for_shutdown(&mut stop) => {
+                    Err(anyhow::anyhow!("interrupted by {}", ops::signal_label(sig)))
+                }
+                res = answer => res,
             };
-            drop(_permit);
             let r = res.map_err(McpError::ToolExecution)?;
             let ok = !r.truncated;
             let mut val =
@@ -1337,7 +1382,8 @@ async fn call_tool(
                 )));
             }
             validate_commit_message(parsed.commit_message.as_deref())?;
-            let resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
+            parsed.verify.validate().map_err(McpError::InvalidParams)?;
+            let resolved = resolve_for_call(resolver, base)?;
             let client = scope_call_client(&resolved.client, &parsed.overrides)?;
             let base = &resolved.base;
             let dry_run = base.dry_run || parsed.dry_run;
@@ -1370,9 +1416,7 @@ async fn call_tool(
                 Vec::new()
             };
             let (_guard, normalized_paths) = if write && !dry_run {
-                locks
-                    .acquire(parsed.verify.verify.is_some() || auto_commit, &target_paths)
-                    .await
+                locks.acquire(&target_paths).await
             } else {
                 (None, None)
             };
@@ -1384,6 +1428,8 @@ async fn call_tool(
             let mut opts = base.with_overrides(&parsed.overrides, Some(&parsed.verify));
             opts.dry_run = dry_run;
             opts.context = shared_context;
+            opts.commit_gate =
+                Some(locks.commit_gate(parsed.verify.verify.is_some() || auto_commit));
             if parsed.no_instructions {
                 opts.instructions = None;
             }
@@ -1393,13 +1439,14 @@ async fn call_tool(
             opts.commit_message = parsed.commit_message;
             opts.commit_command = Some("batch".to_string());
             opts.undo_command = (write && !dry_run && record_undo).then(|| "batch".to_string());
-            let report = batch::run_with_report_and_normalized(
+            let report = batch::run_with_report_and_normalized_with_progress(
                 &client,
                 jobs,
                 &opts,
                 normalized_paths.as_deref(),
                 "skipped due to fail_fast",
                 llm_permits.cloned(),
+                progress.map(ProgressEmitter::into_job_callback),
             )
             .await;
             let (mut value, ok) = report
@@ -1410,7 +1457,7 @@ async fn call_tool(
         }
         "mercury_status" => {
             let _parsed: StatusArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
-            let resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
+            let resolved = resolve_for_call(resolver, base)?;
             let value = build_status_report(&resolved.client, &resolved.base);
             Ok((value, true))
         }
@@ -1568,6 +1615,45 @@ async fn write_reply(stdout: &StdoutWriter, reply: &Value) -> Result<()> {
     stdout.write_value(reply).await
 }
 
+/// Stop signals of the tool calls in flight, by request id.
+#[derive(Default)]
+struct RunningCalls {
+    calls: StdMutex<HashMap<String, watch::Sender<Option<u8>>>>,
+}
+
+impl RunningCalls {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, watch::Sender<Option<u8>>>> {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn start(&self, id: &Value) -> ops::ShutdownRx {
+        let (tx, rx) = watch::channel(None);
+        self.lock().insert(id.to_string(), tx);
+        rx
+    }
+
+    fn finish(&self, id: &Value) {
+        self.lock().remove(&id.to_string());
+    }
+
+    /// The client no longer wants this call: stop asking the model, write
+    /// nothing, and roll back if its check is already running.
+    fn cancel(&self, id: &Value) {
+        if let Some(tx) = self.lock().get(&id.to_string()) {
+            let _ = tx.send(Some(CANCELLED));
+        }
+    }
+
+    fn stop_all(&self, code: u8) {
+        for tx in self.lock().values() {
+            let _ = tx.send(Some(code));
+        }
+    }
+}
+
+/// Reported to the run like Ctrl-C would be.
+const CANCELLED: u8 = 130;
+
 pub async fn serve(resolver: Arc<dyn ClientResolver>, base: RunOptions) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let (stdout, writer_handle) = StdoutWriter::spawn();
@@ -1577,6 +1663,15 @@ pub async fn serve(resolver: Arc<dyn ClientResolver>, base: RunOptions) -> Resul
     let sem = Arc::new(Semaphore::new(base.concurrency.max(1)));
     let llm_sem = Arc::new(Semaphore::new(base.concurrency.max(1)));
     let mut tasks = JoinSet::new();
+    let running = Arc::new(RunningCalls::default());
+    // Each call listens to its own signal, so pass a process-wide one on.
+    let relay = tokio::spawn({
+        let (running, mut rx) = (Arc::clone(&running), base.shutdown.clone());
+        async move {
+            let code = ops::wait_for_shutdown(&mut rx).await;
+            running.stop_all(code);
+        }
+    });
 
     loop {
         let next = tokio::select! {
@@ -1595,8 +1690,19 @@ pub async fn serve(resolver: Arc<dyn ClientResolver>, base: RunOptions) -> Resul
         }
         match serde_json::from_str::<Value>(&line) {
             Ok(msg) => {
-                let is_tool_call = msg.get("method").and_then(Value::as_str) == Some("tools/call")
-                    && msg.get("id").is_some();
+                let method = msg.get("method").and_then(Value::as_str);
+                if method == Some("notifications/cancelled") {
+                    running.cancel(&msg["params"]["requestId"]);
+                    continue;
+                }
+                let call_id = msg
+                    .get("id")
+                    .filter(|_| method == Some("tools/call"))
+                    .cloned();
+                // Registered before the next line is read, so a cancellation
+                // right behind the call cannot miss it.
+                let stop = call_id.as_ref().map(|id| running.start(id));
+                let running = Arc::clone(&running);
                 let resolver = Arc::clone(&resolver);
                 let base = Arc::clone(&base);
                 let locks = Arc::clone(&locks);
@@ -1604,29 +1710,42 @@ pub async fn serve(resolver: Arc<dyn ClientResolver>, base: RunOptions) -> Resul
                 let sem = Arc::clone(&sem);
                 let llm_sem = Arc::clone(&llm_sem);
                 tasks.spawn(async move {
-                    let _permit = if is_tool_call {
-                        let mut rx = base.shutdown.clone();
-                        tokio::select! {
-                            biased;
-                            _ = ops::wait_for_shutdown(&mut rx) => return Ok(()),
-                            permit = sem.acquire_owned() => Some(permit.expect("semaphore open")),
-                        }
-                    } else {
-                        None
-                    };
-                    if ops::shutdown_signal(base.shutdown.as_ref()).is_some() {
-                        return Ok(());
+                    let mut call_base = (*base).clone();
+                    if stop.is_some() {
+                        call_base.shutdown = stop;
                     }
-                    if let Some(reply) = handle_with_resolver_and_locks(
-                        resolver.as_ref(),
-                        &base,
-                        &locks,
-                        Some(&llm_sem),
-                        Some(&stdout),
-                        &msg,
-                    )
-                    .await
-                    {
+                    let reply = async {
+                        let _permit = match &call_id {
+                            Some(_) => {
+                                let mut rx = call_base.shutdown.clone();
+                                tokio::select! {
+                                    biased;
+                                    _ = ops::wait_for_shutdown(&mut rx) => return None,
+                                    permit = sem.acquire_owned() => {
+                                        Some(permit.expect("semaphore open"))
+                                    }
+                                }
+                            }
+                            None => None,
+                        };
+                        handle_with_resolver_and_locks(
+                            resolver.as_ref(),
+                            &call_base,
+                            &locks,
+                            Some(&llm_sem),
+                            Some(&stdout),
+                            &msg,
+                        )
+                        .await
+                    }
+                    .await;
+                    if let Some(id) = &call_id {
+                        running.finish(id);
+                    }
+                    // A cancelled call gets no answer; the client has moved on.
+                    let shutting_down = ops::shutdown_signal(base.shutdown.as_ref()).is_some();
+                    let stopped = ops::shutdown_signal(call_base.shutdown.as_ref()).is_some();
+                    if let Some(reply) = reply.filter(|_| shutting_down || !stopped) {
                         write_reply(&stdout, &reply).await?;
                     }
                     Ok::<(), anyhow::Error>(())
@@ -1655,6 +1774,7 @@ pub async fn serve(resolver: Arc<dyn ClientResolver>, base: RunOptions) -> Resul
             }
         }
     }
+    relay.abort();
     if let Some(err) = first_err {
         return Err(err);
     }
@@ -2088,16 +2208,16 @@ mod tests {
 
         let locks = WorkspaceLocks::default();
         {
-            let _g = locks.acquire(false, std::slice::from_ref(&a)).await;
+            let _g = locks.acquire(std::slice::from_ref(&a)).await;
             assert_eq!(locks.paths.lock().unwrap().len(), 1);
         }
         // After dropping the first guard, acquiring a different path prunes the dead entry.
-        let _g2 = locks.acquire(false, std::slice::from_ref(&b)).await;
+        let _g2 = locks.acquire(std::slice::from_ref(&b)).await;
         assert_eq!(locks.paths.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
-    async fn workspace_locks_allows_disjoint_and_serializes_same_or_verify() {
+    async fn workspace_locks_serialize_same_file_and_exclusive_commits() {
         let dir = tempfile::tempdir().unwrap();
         let sub = dir.path().join("sub");
         std::fs::create_dir(&sub).unwrap();
@@ -2110,12 +2230,12 @@ mod tests {
         let locks = Arc::new(WorkspaceLocks::default());
 
         // Hold write lock on a.txt.
-        let guard_a = locks.acquire(false, std::slice::from_ref(&a)).await;
+        let guard_a = locks.acquire(std::slice::from_ref(&a)).await;
 
         // Disjoint write lock on b.txt succeeds immediately.
         let guard_b = tokio::time::timeout(
             Duration::from_millis(200),
-            locks.acquire(false, std::slice::from_ref(&b)),
+            locks.acquire(std::slice::from_ref(&b)),
         )
         .await
         .expect("disjoint path should not block");
@@ -2123,40 +2243,30 @@ mod tests {
         // Same canonical path via `sub/../a.txt` must block while guard_a is held.
         assert!(tokio::time::timeout(
             Duration::from_millis(50),
-            locks.acquire(false, std::slice::from_ref(&a_alias)),
+            locks.acquire(std::slice::from_ref(&a_alias)),
         )
         .await
         .is_err());
-
-        // Verify lock must block while write locks are held.
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), locks.acquire(true, &[]))
-                .await
-                .is_err()
-        );
 
         drop(guard_a);
         drop(guard_b);
 
-        // Verify lock now succeeds and blocks both writes and other verifies.
-        let verify_guard =
-            tokio::time::timeout(Duration::from_millis(200), locks.acquire(true, &[]))
-                .await
-                .expect("verify lock should succeed after writes drop");
-
-        assert!(tokio::time::timeout(
-            Duration::from_millis(50),
-            locks.acquire(false, std::slice::from_ref(&a)),
-        )
-        .await
-        .is_err());
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), locks.acquire(true, &[]))
-                .await
-                .is_err()
-        );
-
-        drop(verify_guard);
+        // An exclusive commit gate keeps every other commit out; shared ones
+        // only keep the exclusive one out.
+        let blocked = |r: std::result::Result<_, _>| r.is_err();
+        let wait = Duration::from_millis(50);
+        let shared = Arc::clone(&locks.commit_gate(false).lock)
+            .read_owned()
+            .await;
+        assert!(blocked(
+            tokio::time::timeout(wait, locks.acquire_exclusive()).await
+        ));
+        drop(shared);
+        let exclusive = locks.acquire_exclusive().await;
+        assert!(blocked(
+            tokio::time::timeout(wait, locks.acquire_exclusive()).await
+        ));
+        drop(exclusive);
     }
 
     #[tokio::test]
@@ -2175,13 +2285,13 @@ mod tests {
 
         let t1 = tokio::spawn(async move {
             for _ in 0..20 {
-                let _g = l1.acquire(false, &[a1.clone(), b1.clone()]).await;
+                let _g = l1.acquire(&[a1.clone(), b1.clone()]).await;
                 tokio::task::yield_now().await;
             }
         });
         let t2 = tokio::spawn(async move {
             for _ in 0..20 {
-                let _g = l2.acquire(false, &[b2.clone(), a2.clone()]).await;
+                let _g = l2.acquire(&[b2.clone(), a2.clone()]).await;
                 tokio::task::yield_now().await;
             }
         });
@@ -2297,7 +2407,7 @@ mod tests {
 
         // Hold an exclusive lock on the target file to verify conflicting selectors
         // fail fast without blocking on workspace lock acquisition.
-        let _guard = locks.acquire(false, std::slice::from_ref(&file)).await;
+        let _guard = locks.acquire(std::slice::from_ref(&file)).await;
 
         let reply = tokio::time::timeout(
             Duration::from_millis(200),
@@ -2526,6 +2636,7 @@ mod tests {
             verify: Some("cargo check".into()),
             verify_timeout: Some(ops::DEFAULT_VERIFY_TIMEOUT_SECS),
             verify_retries: 0,
+            keep_passing: false,
         };
 
         assert_tool_contract(
@@ -2544,6 +2655,7 @@ mod tests {
                 overrides: overrides.clone(),
                 verify: verify.clone(),
                 skip_safety_guards: true,
+                patch: false,
                 require_clean_git: true,
                 auto_commit: Some(true),
                 commit_message: Some("custom commit".into()),
@@ -3269,7 +3381,7 @@ mod tests {
         let locks = WorkspaceLocks::default();
 
         // Hold an exclusive workspace lock to confirm multi-file `lines` fails fast without blocking.
-        let _guard = locks.acquire(true, &[]).await;
+        let _guard = locks.acquire_exclusive().await;
 
         let reply = tokio::time::timeout(
             Duration::from_millis(200),
@@ -3319,7 +3431,7 @@ mod tests {
         let locks = Arc::new(WorkspaceLocks::default());
 
         // Hold a per-file lock on the expanded file `a.rs` (not the directory path).
-        let guard = locks.acquire(false, std::slice::from_ref(&a)).await;
+        let guard = locks.acquire(std::slice::from_ref(&a)).await;
 
         let locks_clone = Arc::clone(&locks);
         let dir_str = dir.path().to_string_lossy().into_owned();
@@ -3379,7 +3491,7 @@ mod tests {
         let locks = WorkspaceLocks::default();
 
         // Hold an exclusive verify lock on the workspace; dry-run calls must never block on it.
-        let _guard = locks.acquire(true, &[]).await;
+        let _guard = locks.acquire_exclusive().await;
 
         let calls = [
             json!({
@@ -4338,7 +4450,7 @@ api_key_env = "MERCURY_TEST_MISSING_STATUS_KEY_999"
         let base = default_options(1);
         let locks = WorkspaceLocks::default();
         // Hold an exclusive workspace lock to verify -32602 parameter errors fail fast without blocking.
-        let _guard = locks.acquire(true, &[]).await;
+        let _guard = locks.acquire_exclusive().await;
 
         let invalid_cases = [
             // Unknown profile across all four tools
@@ -4514,8 +4626,8 @@ api_key_env = "MERCURY_TEST_MISSING_STATUS_KEY_999"
         let base = default_options(1);
         let locks = Arc::new(WorkspaceLocks::default());
 
-        // Hold a shared write lock on a file.
-        let write_guard = locks.acquire(false, std::slice::from_ref(&file)).await;
+        // Another call is writing right now.
+        let write_guard = Arc::clone(&locks.workspace).read_owned().await;
 
         // `mercury_undo` with `dry_run: true` does NOT wait for the exclusive lock.
         let dry_reply = tokio::time::timeout(

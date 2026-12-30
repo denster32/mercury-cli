@@ -76,6 +76,8 @@ fn writing() -> Value {
         "write": flag("Apply the changes. Without it you only get diffs."),
         "verify": {"type": "string", "description": "Shell command to run after writing (implies write). If it fails, every file is restored."},
         "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds."},
+        "verify_retries": {"type": "integer", "default": 0, "maximum": ops::MAX_VERIFY_RETRIES, "description": "Send verify errors back to the model up to N times."},
+        "keep_passing": flag("If verify fails, restore only the files that make it fail."),
         "diff": {"type": "string", "enum": ["full", "stat"], "default": "full", "description": "`stat` returns added/removed line counts instead of diffs, for big runs you check with verify."},
         "require_clean_git": flag("Refuse to touch files with uncommitted changes."),
         "auto_commit": {"type": "boolean", "description": "Commit the written files once verified."},
@@ -90,6 +92,7 @@ fn selectors() -> Value {
         "lines": {"type": "string", "description": "Rewrite only START:END (1-based, inclusive)."},
         "symbol": {"type": "string", "description": "Rewrite only this function, class or type."},
         "regex": {"type": "string", "description": "Rewrite only the lines around this unique match."},
+        "patch": flag("Have the model return only the changed lines: cheaper on long files."),
         "skip_safety_guards": flag("Allow large deletions and removed imports.")
     })
 }
@@ -138,6 +141,7 @@ pub(crate) fn tool_list() -> Value {
         "changed": {"type": "boolean"},
         "written": {"type": "boolean"},
         "reverted": {"type": "boolean"},
+        "created": {"type": "boolean"},
         "diff": {"type": "string"},
         "added": {"type": "integer"},
         "removed": {"type": "integer"},
@@ -154,7 +158,11 @@ pub(crate) fn tool_list() -> Value {
                 "exit_code": {"type": ["integer", "null"]},
                 "duration_ms": {"type": "integer"},
                 "output_tail": {"type": "string"},
-                "revert_errors": {"type": "array"}
+                "revert_errors": {"type": "array"},
+                "repair_errors": {"type": "array"},
+                "retries_used": {"type": "integer"},
+                "stop_reason": {"type": "string"},
+                "kept_passing": {"type": "object"}
             }),
             &["command", "passed", "output_tail"],
         ),
@@ -254,7 +262,7 @@ pub(crate) fn tool_list() -> Value {
             &json!({
                 "op": {"type": "string", "enum": ["edit", "fill", "gen"]},
                 "id": {"description": "Echoed in the result (default: job index)."},
-                "file": {"type": "string", "description": "edit, fill: one file."},
+                "file": {"type": "string", "description": "edit, fill: one file. gen: write the answer here instead of returning it."},
                 "instruction": {"type": "string", "description": "edit: the change to make."},
                 "prompt": {"type": "string", "description": "gen: the prompt."}
             }),
@@ -317,7 +325,7 @@ pub(crate) fn tool_list() -> Value {
         },
         {
             "name": "mercury_batch",
-            "description": "Run many different edit, fill and gen jobs at once, with one verify for all of them. Each job is an object like {\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"...\"}, {\"op\":\"fill\",\"file\":\"b.rs\"} or {\"op\":\"gen\",\"prompt\":\"...\"}. Job fields override the batch's.",
+            "description": "Run many different edit, fill and gen jobs at once, with one verify for all of them. Each job is an object like {\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"...\"}, {\"op\":\"fill\",\"file\":\"b.rs\"} or {\"op\":\"gen\",\"file\":\"c.rs\",\"prompt\":\"...\"}. Job fields override the batch's.",
             "annotations": annotations(false, false, true),
             "inputSchema": object(
                 &[
@@ -374,6 +382,6 @@ mod tests {
             seen_by_agent < 13_000,
             "tool names, descriptions and inputs take {seen_by_agent} bytes of every agent session"
         );
-        assert!(tools.to_string().len() < 19_000);
+        assert!(tools.to_string().len() < 20_000);
     }
 }
