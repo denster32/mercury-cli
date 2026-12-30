@@ -1928,9 +1928,10 @@ fn build_repair_instruction(task: &FileTask, verify: &VerifyReport) -> String {
             verify.command
         )
     } else {
+        let fence = tasks::fence_around([tail]);
         format!(
             "The previous edit failed verification command `{}` ({status}).\n\n\
-             Verification output:\n```\n{tail}\n```\n\n\
+             Verification output:\n{fence}\n{tail}\n{fence}\n\n\
              {original_goal}\n\n\
              Fix the error above so the verification command passes while preserving the original goal and untouched code.",
             verify.command
