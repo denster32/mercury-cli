@@ -31,6 +31,10 @@ impl Stub {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
+                // HTTP clients open spare connections and drop them unused.
+                if reader.fill_buf().map_or(true, <[u8]>::is_empty) {
+                    continue;
+                }
                 let mut len = 0usize;
                 let mut req_headers = std::collections::BTreeMap::new();
                 loop {

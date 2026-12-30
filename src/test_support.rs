@@ -44,6 +44,10 @@ impl MockServer {
                     continue;
                 };
                 let mut reader = BufReader::new(clone);
+                // HTTP clients open spare connections and drop them unused: no hit.
+                if reader.fill_buf().map_or(true, <[u8]>::is_empty) {
+                    continue;
+                }
                 let mut len = 0usize;
                 loop {
                     let mut line = String::new();
@@ -108,6 +112,10 @@ impl MockServer {
                         return;
                     };
                     let mut reader = BufReader::new(clone);
+                    // HTTP clients open spare connections and drop them unused: no hit.
+                    if reader.fill_buf().map_or(true, <[u8]>::is_empty) {
+                        return;
+                    }
                     let mut len = 0usize;
                     loop {
                         let mut line = String::new();
