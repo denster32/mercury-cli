@@ -19497,6 +19497,23 @@ fn fill_watch_preview_prints_diff_without_modifying_disk() {
     assert_eq!(stub.count(), 1);
 }
 
+/// Wait until `path` has held `text` for a whole `quiet` period, however long
+/// a busy machine takes to get there.
+#[cfg(unix)]
+fn settles_to(path: &Path, text: &str, quiet: Duration) -> bool {
+    let started = std::time::Instant::now();
+    let mut since = started;
+    while started.elapsed() < Duration::from_secs(10) {
+        thread::sleep(Duration::from_millis(10));
+        if std::fs::read_to_string(path).ok().as_deref() != Some(text) {
+            since = std::time::Instant::now();
+        } else if since.elapsed() >= quiet {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(unix)]
 #[test]
 fn fill_watch_verify_rollback_and_ready_for_next_save() {
@@ -19530,11 +19547,9 @@ fn fill_watch_verify_rollback_and_ready_for_next_save() {
         wait_until(Duration::from_secs(5), || stub.count() >= 1),
         "first verify cycle did not trigger"
     );
-    // Allow verify + rollback + several quiet poll cycles; must not loop infinitely.
-    thread::sleep(Duration::from_millis(450));
-    assert_eq!(
-        std::fs::read_to_string(&target).unwrap(),
-        v1,
+    // Several quiet poll cycles must pass after the rollback without a new run.
+    assert!(
+        settles_to(&target, v1, Duration::from_millis(450)),
         "failed verify must roll back file"
     );
     assert_eq!(stub.count(), 1, "rollback must not re-trigger watch loop");
@@ -19546,8 +19561,7 @@ fn fill_watch_verify_rollback_and_ready_for_next_save() {
         wait_until(Duration::from_secs(5), || stub.count() >= 2),
         "watch did not remain ready for next save after verify rollback"
     );
-    thread::sleep(Duration::from_millis(250));
-    assert_eq!(std::fs::read_to_string(&target).unwrap(), v2);
+    assert!(settles_to(&target, v2, Duration::from_millis(250)));
 
     send_sigint(&child);
     let output = child.wait_with_output().unwrap();
@@ -19757,16 +19771,24 @@ fn fill_watch_require_clean_git_refuses_dirty_and_untracked_files() {
     assert_eq!(std::fs::read_to_string(&untracked).unwrap(), untracked_body);
 
     let stdout = String::from_utf8(output.stdout).unwrap();
-    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    // A poll can fall between the two saves, so they may come in one cycle or
+    // two. Either way each file is reported exactly once.
+    let mut reported = Vec::new();
+    for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
+        let cycle: Value = serde_json::from_str(line).expect("valid NDJSON report");
+        assert_eq!(cycle["ok"], false);
+        for file in cycle["files"].as_array().unwrap() {
+            assert_eq!(file["written"], false);
+            assert_eq!(file["error_code"], "dirty_git");
+            reported.push(file["path"].as_str().unwrap().to_string());
+        }
+    }
+    reported.sort();
     assert_eq!(
-        lines.len(),
-        1,
-        "expected exactly 1 suppressed dirty_git cycle, got: {stdout}"
+        reported,
+        ["src/tracked.rs", "src/untracked.rs"],
+        "each dirty file must be reported once, got: {stdout}"
     );
-    let rep: Value = serde_json::from_str(lines[0]).expect("valid NDJSON report");
-    assert_eq!(rep["ok"], false);
-    assert_eq!(rep["files"][0]["written"], false);
-    assert_eq!(rep["files"][0]["error_code"], "dirty_git");
 
     // 2. Config `require_clean_git = true` also enforces the guard without the CLI flag.
     let cfg_guard = dir.path().join("mercury-clean.toml");
