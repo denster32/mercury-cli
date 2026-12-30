@@ -95,8 +95,19 @@ pub(crate) fn fence_around<'a>(bodies: impl IntoIterator<Item = &'a str>) -> Str
     "`".repeat(longest.map_or(3, |n| n + 1))
 }
 
+/// Whether a generated file should hold only the code of the answer. A fence or
+/// an introduction has no place in source, but text files want all of it.
+pub fn holds_code(path: &Path) -> bool {
+    let Some(extension) = path.extension().and_then(|e| e.to_str()) else {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        return name.ends_with("file"); // Makefile, Dockerfile, Justfile
+    };
+    let prose = ["txt", "text", "rst", "adoc", "org", "tex"];
+    !may_contain_fences(path, "") && !prose.iter().any(|p| p.eq_ignore_ascii_case(extension))
+}
+
 /// Whether the text a model writes for this file may itself contain fences.
-pub(crate) fn may_contain_fences(path: &Path, original: &str) -> bool {
+fn may_contain_fences(path: &Path, original: &str) -> bool {
     let markdown = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         matches!(
             e.to_ascii_lowercase().as_str(),
@@ -3582,6 +3593,28 @@ export function target() {
             mismatch.starts_with("model JSON does not match schema at /id:"),
             "unexpected mismatch error: {mismatch}"
         );
+    }
+
+    #[test]
+    fn generated_source_files_hold_code_and_text_files_the_answer() {
+        for code in [
+            "a.rs",
+            "x/b.test.ts",
+            "c.json",
+            "Makefile",
+            "docker/Dockerfile",
+        ] {
+            assert!(holds_code(Path::new(code)), "{code}");
+        }
+        for text in [
+            "README.md",
+            "notes.txt",
+            "a.RST",
+            "COMMIT_MSG",
+            "/dev/stdout",
+        ] {
+            assert!(!holds_code(Path::new(text)), "{text}");
+        }
     }
 
     #[test]

@@ -29932,3 +29932,19 @@ fn a_stopped_batch_saves_the_jobs_it_never_ran() {
     let left: Vec<&str> = saved.lines().collect();
     assert_eq!(left, [&jobs[1], &jobs[2], &jobs[3], &jobs[4]]);
 }
+
+#[test]
+fn gen_output_keeps_only_the_code_in_a_source_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let answer = "Here you go:\n```rust\nfn a() {}\n```\nEnjoy!";
+    let stub = Stub::start(move |_, _| (200, reply(answer)));
+    let cfg = stub_config(dir.path(), &stub.url);
+    for (name, expected) in [("a.rs", "fn a() {}"), ("a.md", answer), ("a.txt", answer)] {
+        mercury(dir.path(), &cfg)
+            .args(["gen", "-o", name, "x"])
+            .assert()
+            .success();
+        let written = std::fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!(written.trim_end(), expected, "{name}");
+    }
+}

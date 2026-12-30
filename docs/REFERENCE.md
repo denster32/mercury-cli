@@ -87,7 +87,7 @@ One JSON object per line. `op` is `edit`, `fill` or `gen`. `id` is optional and 
 | `context`, `include_ignored`, `system`, `no_instructions` | all | As the flags. |
 | `provider`, `model`, `profile`, `temperature`, `max_tokens`, `max_cost` | all | Override the batch for this job. |
 
-A `gen` job with a `file` creates that file, or replaces it, under the same rules as an edit: a diff until `--write` or `--verify`, removed again when the check fails, and undone by `mercury undo`. New files report `created: true`. In anything but Markdown, only the code of the answer is kept.
+A `gen` job with a `file` creates that file, or replaces it, under the same rules as an edit: a diff until `--write` or `--verify`, removed again when the check fails, and undone by `mercury undo`. New files report `created: true`. A source file gets only the code of the answer, as with `--code`; Markdown and plain text files get all of it. `gen --output` does the same.
 
 `--context` on the batch gives every job the same reference files, on top of its own.
 

@@ -730,8 +730,7 @@ fn build_file_request_with_overrides<'a>(
                 .flatten(),
             context: Vec::new(),
             history: Vec::new(),
-            // A fence or an introduction has no place in a source file.
-            code_only: schema.is_none() && (*code || !tasks::may_contain_fences(&job.path, "")),
+            code_only: schema.is_none() && (*code || tasks::holds_code(&job.path)),
             schema: schema.clone(),
             max_tokens: max_tokens.or(Some(MAX_NEW_FILE_TOKENS)),
             temperature,
