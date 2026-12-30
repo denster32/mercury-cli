@@ -36,7 +36,7 @@ Batch lines: `{"op":"edit","file":"a.rs","instruction":"..."}`, `{"op":"fill","f
 
 - Without `--write` or `--verify` you only get a diff.
 - `-c PATH` adds read-only context (file, directory or glob). `--json` gives a parseable report. `--max-cost USD` caps a run.
-- Quote globs. A glob or directory may match up to 64 files.
+- Quote globs. `'!src/generated'` leaves files out. A glob or directory may match up to 64 files.
 
 ## Rules
 

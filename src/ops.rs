@@ -18,6 +18,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{watch, Semaphore};
 
+use crate::exclude::Excludes;
 use crate::provider::{Client, Message, RequestEstimate, Usage};
 use crate::salvage;
 use crate::tasks::{self, EditRequest, FillRequest, GenRequest, Meta};
@@ -36,7 +37,7 @@ pub struct DuplicateTargetError {
     pub second: PathBuf,
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
+pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
@@ -3368,6 +3369,8 @@ enum ExpandedOutcome {
     SkippedUnreadable,
     SkippedUnmarked,
     SkippedOversized,
+    /// Left out with `!pattern`.
+    Excluded,
 }
 
 #[derive(Default)]
@@ -3376,6 +3379,7 @@ struct WalkStats {
     skipped_non_text: usize,
     skipped_unmarked: usize,
     skipped_oversized: usize,
+    excluded: usize,
 }
 
 enum ZeroMatchReason {
@@ -3630,6 +3634,7 @@ fn walk_dir<C: PathExpansionCollector>(
             ExpandedOutcome::SkippedNonText => stats.skipped_non_text += 1,
             ExpandedOutcome::SkippedUnmarked => stats.skipped_unmarked += 1,
             ExpandedOutcome::SkippedOversized => stats.skipped_oversized += 1,
+            ExpandedOutcome::Excluded => stats.excluded += 1,
             ExpandedOutcome::SkippedUnreadable => {}
         }
     }
@@ -3654,6 +3659,12 @@ fn check_zero_match<C: PathExpansionCollector>(
     } else {
         ("directory", "contained")
     };
+    if stats.excluded > 0 && stats.skipped_unmarked == 0 {
+        bail!(
+            "{scope} {kind} `{}` {verb} only files that a `!` pattern leaves out",
+            target.display()
+        );
+    }
     if let Some(marker) = collector.fill_marker() {
         if stats.skipped_unmarked > 0 || stats.skipped_oversized > 0 {
             let unmarked_noun = if stats.skipped_unmarked == 1 {
@@ -4321,6 +4332,7 @@ struct TargetCollector<'a> {
     scan_buf: Vec<u8>,
     overlap: Vec<u8>,
     fill_marker: Option<&'a str>,
+    excludes: Excludes,
 }
 
 impl<'a> TargetCollector<'a> {
@@ -4336,6 +4348,7 @@ impl<'a> TargetCollector<'a> {
             scan_buf: Vec::new(),
             overlap: Vec::new(),
             fill_marker,
+            excludes: Excludes::default(),
         }
     }
 
@@ -4433,6 +4446,10 @@ impl PathExpansionCollector for TargetCollector<'_> {
     }
 
     fn push_explicit(&mut self, path: &Path) -> Result<()> {
+        // The shell may have expanded the glob that the `!` was meant for.
+        if self.excludes.contains(path) {
+            return Ok(());
+        }
         let canon = normalize_target_path(path);
         // Preserve duplicate explicit literal arguments (e.g. `a.rs ./a.rs`) so
         // `duplicate_targets` still rejects them, while deduplicating overlaps
@@ -4452,6 +4469,9 @@ impl PathExpansionCollector for TargetCollector<'_> {
         rel: String,
         strip_dot_prefix: bool,
     ) -> Result<ExpandedOutcome> {
+        if self.excludes.contains(path) {
+            return Ok(ExpandedOutcome::Excluded);
+        }
         let mut canon = None;
         if self.has_explicit {
             let c = normalize_target_path(path);
@@ -4505,7 +4525,17 @@ fn expand_targets_sync(paths: &[PathBuf], opts: &TargetOptions) -> Result<Vec<Pa
         opts.max_scan_bytes,
         opts.fill_marker.as_deref(),
     );
-    expand_paths_sync(&mut collector, paths, opts.include_ignored)?;
+    let (paths, excludes) = Excludes::split(paths)?;
+    if paths.is_empty() {
+        return Err(
+            UsageError::new("every target starts with `!`; name what to include too").into(),
+        );
+    }
+    collector.excludes = excludes;
+    expand_paths_sync(&mut collector, &paths, opts.include_ignored)?;
+    if collector.paths.is_empty() {
+        bail!("no targets left: `!` patterns leave out every file");
+    }
     Ok(collector.paths)
 }
 

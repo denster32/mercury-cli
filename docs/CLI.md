@@ -119,7 +119,7 @@ Apply one instruction to one or more files, directories, or globs (in parallel),
 Usage: mercury edit [OPTIONS] <FILES>...
 
 Arguments:
-  <FILES>...  Target file, directory, or glob patterns to edit (`-` reads a single file from stdin and writes the edited code to stdout)
+  <FILES>...  Target file, directory, or glob patterns to edit; `!PATTERN` leaves files out (`-` reads a single file from stdin and writes the edited code to stdout)
 
 Options:
       --filename <PATH>
@@ -186,7 +186,7 @@ Fill lines containing the marker (default MERCURY:FILL) in one or more files, di
 Usage: mercury fill [OPTIONS] [FILES]...
 
 Arguments:
-  [FILES]...  Target file, directory, or glob patterns to fill (`-` reads a single file from stdin and writes the filled code to stdout; or files, directories, or globs to watch when --watch is set, defaulting to `.`)
+  [FILES]...  Target file, directory, or glob patterns to fill; `!PATTERN` leaves files out (`-` reads a single file from stdin and writes the filled code to stdout; or files, directories, or globs to watch when --watch is set, defaulting to `.`)
 
 Options:
       --filename <PATH>

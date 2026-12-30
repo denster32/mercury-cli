@@ -252,7 +252,7 @@ pub(crate) fn tool_list() -> Value {
         ],
     );
 
-    let files = json!({"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "Files, directories or globs."});
+    let files = json!({"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "Files, directories or globs. `!pattern` leaves files out."});
     let job = object(
         &[
             &json!({

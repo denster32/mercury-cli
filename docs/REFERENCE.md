@@ -43,6 +43,8 @@ Every command and flag is listed in [CLI.md](CLI.md), which is generated from `-
 
 Targets and `--context` take files, directories and globs (`*`, `**`, `?`, `[...]`). Quote globs so your shell leaves them alone. Expansion follows `.gitignore`, skips hidden files, `.git`, `target` and `node_modules`, and stops with an error above 64 files. `--include-ignored` brings back ignored and hidden files.
 
+A target that starts with `!` leaves files out, with the rules of a `.gitignore` line: `mercury edit src "!src/generated" "!*.lock" -i "..."`. This works for `edit`, `fill`, `fill --watch` and the `files` of the MCP tools. In an interactive bash, quote it with single quotes.
+
 `--context` files are read-only reference for the model, up to 512 KiB in total. On the command line it also takes `http://` and `https://` URLs, except private and loopback addresses. The MCP server does not fetch URLs.
 
 `-` as the target reads one file from stdin and prints the result, for use as an editor filter. Add `--filename` so mercury knows the language.
@@ -298,7 +300,7 @@ Apply one instruction to one or more files in parallel.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `files` | `string[]` | required | Files, directories or globs (`.gitignore`-aware, at most 64 from expansion). |
+| `files` | `string[]` | required | Files, directories or globs (`.gitignore`-aware, at most 64 from expansion). `!pattern` leaves files out. |
 | `instruction` | `string` | required | The exact change to make. |
 | `lines` | `string` | — | Rewrite only `START:END` (1-based, inclusive) of a single file. |
 | `symbol` | `string` | — | Rewrite only this function, class or type. |
@@ -312,7 +314,7 @@ Write the code for every `MERCURY:FILL` line in the given files.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `files` | `string[]` | required | Files, directories or globs. The older `file` (one path) still works. |
+| `files` | `string[]` | required | Files, directories or globs, and `!pattern` to leave files out. The older `file` (one path) still works. |
 | `hint` | `string` | — | What belongs in the hole, if the marker line does not say. |
 | `marker` | `string` | `"MERCURY:FILL"` | Marker text to look for. |
 

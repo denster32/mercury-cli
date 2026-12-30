@@ -14170,8 +14170,8 @@ fn init_mcp_empty_env_prints_guidance_and_respects_quiet_and_json() {
         .get_output()
         .clone();
     let normal_stdout = String::from_utf8(normal_out.stdout).unwrap();
-    assert!(normal_stdout.contains("no provider environment variables were forwarded"));
-    assert!(normal_stdout.contains("ZENMUX_API_KEY"));
+    assert!(normal_stdout.contains("No provider is set up yet"));
+    assert!(normal_stdout.contains("mercury keys set zenmux"));
     assert!(normal_stdout.contains("mercury doctor"));
 
     // --quiet suppresses next-step guidance.
@@ -29723,4 +29723,95 @@ fn mcp_batch_reports_a_new_file_without_repeating_it() {
     assert_eq!(results[1]["added"], 2);
     assert!(results[1].get("diff").is_none());
     assert!(dir.path().join("tests/a.rs").exists());
+}
+
+#[test]
+fn targets_can_be_left_out_with_a_bang() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src/gen")).unwrap();
+    for name in ["src/a.rs", "src/b.rs", "src/gen/c.rs"] {
+        std::fs::write(dir.path().join(name), "// MERCURY:FILL x\n").unwrap();
+    }
+    let stub = Stub::start(|_, _| (200, reply("```\nfn x() {}\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let edited = |args: &[&str]| -> Vec<String> {
+        let out = mercury(dir.path(), &cfg)
+            .arg("--json")
+            .args(args)
+            .assert()
+            .success();
+        let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        let files = v["files"].as_array().unwrap().iter();
+        files
+            .map(|f| f["path"].as_str().unwrap().replace('\\', "/"))
+            .collect()
+    };
+    for args in [
+        &["edit", "src", "!src/gen", "-i", "x"][..],
+        &["edit", "src/**/*.rs", "!gen", "-i", "x"][..],
+        &[
+            "edit",
+            "src/a.rs",
+            "src/gen/c.rs",
+            "src/b.rs",
+            "!src/gen/**",
+            "-i",
+            "x",
+        ][..],
+        &["fill", "!src/gen", "src"][..],
+    ] {
+        assert_eq!(edited(args), ["src/a.rs", "src/b.rs"], "{args:?}");
+    }
+
+    let before = stub.requests.lock().unwrap().len();
+    for (args, code, message) in [
+        (
+            &["edit", "!src/gen", "-i", "x"][..],
+            2,
+            "name what to include",
+        ),
+        (&["edit", "src", "!src", "-i", "x"][..], 1, "leaves out"),
+        (
+            &["edit", "src/a.rs", "!*.rs", "-i", "x"][..],
+            1,
+            "leave out every file",
+        ),
+        (&["edit", "src", "!", "-i", "x"][..], 2, "invalid exclusion"),
+    ] {
+        mercury(dir.path(), &cfg)
+            .args(args)
+            .assert()
+            .code(code)
+            .stderr(predicates::str::contains(message));
+    }
+    assert_eq!(stub.requests.lock().unwrap().len(), before);
+}
+
+#[test]
+fn init_mcp_accepts_a_key_saved_with_mercury_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dir.path().join("keys.json");
+    let run = |args: &[&str], stdin: &str| {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
+        for name in ["ZENMUX_API_KEY", "OPENROUTER_API_KEY", "MERCURY_LOCAL_URL"] {
+            cmd.env_remove(name);
+        }
+        let out = cmd
+            .current_dir(dir.path())
+            .env("MERCURY_KEYS_FILE", &keys)
+            .args(args)
+            .write_stdin(stdin.to_string())
+            .assert()
+            .success();
+        String::from_utf8(out.get_output().stdout.clone()).unwrap()
+    };
+    let hint = "mercury keys set zenmux";
+    assert!(run(&["init", "--mcp", "claude", "--dry-run"], "").contains(hint));
+    run(&["keys", "set", "zenmux"], "sk-saved-0123456789\n");
+    let out = run(&["init", "--mcp", "claude"], "");
+    assert!(!out.contains(hint), "{out}");
+    assert!(out.contains("mercury doctor"), "{out}");
+    let written = std::fs::read_to_string(dir.path().join(".mcp.json")).unwrap();
+    assert!(!written.contains("sk-saved"), "{written}");
+    assert!(written.contains("MERCURY_KEYS_FILE"), "{written}");
 }

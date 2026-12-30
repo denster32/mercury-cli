@@ -212,7 +212,7 @@ enum Command {
     },
     /// Apply one instruction to one or more files, directories, or globs (in parallel), or `-` to filter stdin to stdout. Prints diffs unless --write.
     Edit {
-        /// Target file, directory, or glob patterns to edit (`-` reads a single file from stdin and writes the edited code to stdout).
+        /// Target file, directory, or glob patterns to edit; `!PATTERN` leaves files out (`-` reads a single file from stdin and writes the edited code to stdout).
         #[arg(required = true)]
         files: Vec<PathBuf>,
         /// Virtual file path when reading target source from stdin (`-`), used for language detection and diff headers.
@@ -272,7 +272,7 @@ enum Command {
     },
     /// Fill lines containing the marker (default MERCURY:FILL) in one or more files, directories, or globs (in parallel), or `-` to filter stdin to stdout.
     Fill {
-        /// Target file, directory, or glob patterns to fill (`-` reads a single file from stdin and writes the filled code to stdout; or files, directories, or globs to watch when --watch is set, defaulting to `.`).
+        /// Target file, directory, or glob patterns to fill; `!PATTERN` leaves files out (`-` reads a single file from stdin and writes the filled code to stdout; or files, directories, or globs to watch when --watch is set, defaulting to `.`).
         #[arg(required_unless_present = "watch")]
         files: Vec<PathBuf>,
         /// Virtual file path when reading target source from stdin (`-`), used for language detection and diff headers.
@@ -1819,12 +1819,20 @@ async fn run_init(
         } else {
             println!("{} already up to date (mcp: {})", report.path, report.host);
         }
-        if !json && !quiet && report.env_keys.is_empty() {
-            println!(
-                "\nNote: no provider environment variables were forwarded.\nNext steps:\n  1. Export a provider key or local server URL:\n     export ZENMUX_API_KEY=...      # hosted LLaDA 2.1 diffusion LLM\n     export OPENROUTER_API_KEY=...  # fast autoregressive fallback\n     export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server\n  2. Re-run `mercury init --mcp {}{} --force` to forward them, then run `mercury doctor` to verify your setup.",
-                report.host,
-                if global { " --global" } else { "" },
-            );
+        if !json && !quiet {
+            let flag = if global { " --global" } else { "" };
+            if cfg.providers.keys().any(|name| cfg.is_provider_ready(name)) {
+                println!("\nRun `mercury doctor` to check that a model answers.");
+            } else {
+                println!(
+                    "\nNo provider is set up yet. Do one of these, then run `mercury doctor`:\n  \
+                     mercury keys set zenmux        # hosted LLaDA 2.1 diffusion LLM\n  \
+                     mercury keys set openrouter    # fast autoregressive fallback\n  \
+                     export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server; then \
+                     run `mercury init --mcp {}{flag} --force` again to pass it on",
+                    report.host,
+                );
+            }
         }
         return Ok(exit::OK);
     }

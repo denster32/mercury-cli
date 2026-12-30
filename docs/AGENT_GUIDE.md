@@ -57,7 +57,7 @@ Also useful:
 - `-c PATH` adds read-only context: a file, directory or glob. Repeat it as needed.
 - `--json` gives a report you can parse. `--instruction-file PATH` avoids quoting trouble with long instructions.
 - `--max-cost USD` caps a run. `--dry-run` shows targets and worst-case cost without calling a model.
-- Quote globs. One call takes up to 64 files from globs and directories.
+- Quote globs, and leave files out with `!`: `mercury edit src '!src/generated' -i "..."`. One call takes up to 64 files from globs and directories.
 
 ## Write the instruction like a spec
 
