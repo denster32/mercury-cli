@@ -18,6 +18,7 @@ pub mod init_wizard;
 pub mod keys;
 pub mod logs;
 pub mod mcp;
+mod mcp_schema;
 pub mod mcp_setup;
 pub mod ops;
 pub mod provider;
