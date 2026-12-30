@@ -76,6 +76,91 @@ fn parse_fence(line: &str) -> Option<(usize, &str)> {
     Some((ticks, info))
 }
 
+/// A backtick fence longer than any fence inside `bodies`, so prompt sections
+/// that contain Markdown stay unambiguous. Plain code keeps the usual three.
+pub(crate) fn fence_around<'a>(bodies: impl IntoIterator<Item = &'a str>) -> String {
+    let longest = bodies
+        .into_iter()
+        .flat_map(str::lines)
+        .filter_map(|l| {
+            let ticks = l.trim_start().bytes().take_while(|&b| b == b'`').count();
+            (ticks >= 3).then_some(ticks)
+        })
+        .max();
+    "`".repeat(longest.map_or(3, |n| n + 1))
+}
+
+/// Whether the text a model writes for this file may itself contain fences.
+fn may_contain_fences(path: &Path, original: &str) -> bool {
+    let markdown = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "md" | "mdx" | "markdown" | "mdc" | "qmd" | "rmd"
+        )
+    });
+    markdown || original.lines().any(|l| parse_fence(l).is_some())
+}
+
+fn answer_fence_rule(fence: &str) -> String {
+    format!(
+        "\n\nThe content can hold ``` lines of its own, so open and close your answer with \
+         {} backticks ({fence}).",
+        fence.len()
+    )
+}
+
+/// True when every fenced block opened in `text` is closed again.
+fn fences_balanced(text: &str) -> bool {
+    let mut open: Option<usize> = None;
+    for (ticks, info) in text.lines().filter_map(parse_fence) {
+        match open {
+            None => open = Some(ticks),
+            Some(n) if ticks >= n && info.is_empty() => open = None,
+            Some(_) => {}
+        }
+    }
+    open.is_none()
+}
+
+/// Like [`extract_code`], for content that has fences of its own. The outer
+/// block then ends at the *last* fence able to close it: stopping at the first
+/// bare ``` would cut a Markdown file off at its first code sample.
+fn extract_fenced_document(raw: &str, original: &str) -> String {
+    let text = strip_think(raw);
+    let lines: Vec<&str> = text.lines().collect();
+    // Some models skip the outer fence and return the document as it is.
+    let first = |s: &str| {
+        s.lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(str::to_string)
+    };
+    let unfenced = first(&text)
+        .is_some_and(|l| first(original).as_ref() == Some(&l) && parse_fence(&l).is_none());
+    let open = lines
+        .iter()
+        .enumerate()
+        .find_map(|(i, l)| parse_fence(l).map(|(ticks, _)| (i, ticks)));
+    let (false, Some((open_idx, ticks))) = (unfenced, open) else {
+        return text.trim_matches(['\r', '\n']).to_string();
+    };
+    let close = lines
+        .iter()
+        .enumerate()
+        .skip(open_idx + 1)
+        .rfind(|(_, l)| parse_fence(l).is_some_and(|(n, info)| n >= ticks && info.is_empty()))
+        .map_or(lines.len(), |(i, _)| i);
+    lines[open_idx + 1..close].join("\n")
+}
+
+fn extract_file_code(raw: &str, original: &str, fenced: bool) -> String {
+    if fenced {
+        extract_fenced_document(raw, original)
+    } else {
+        extract_code(raw)
+    }
+}
+
 /// Extract model output from the first complete fenced code block, tracking
 /// opening backtick count and nested fence depth so files that themselves
 /// contain fences survive. Text without fences is returned trimmed of
@@ -1325,8 +1410,9 @@ pub(crate) fn prepare_gen_with_context(
     context: &[(&str, &str)],
 ) -> (Vec<Message>, ChatOptions) {
     let mut user = String::new();
+    let fence = fence_around(context.iter().map(|(_, b)| *b));
     for (path, body) in context {
-        user.push_str(&format!("File `{path}`:\n```\n{body}\n```\n\n"));
+        user.push_str(&format!("File `{path}`:\n{fence}\n{body}\n{fence}\n\n"));
     }
     user.push_str(&req.prompt);
     if req.code_only {
@@ -1631,6 +1717,14 @@ fn check_edit_guards(req: &EditRequest<'_>, new_content: &str) -> Result<()> {
             "{display}: edit safety guard (placeholder marker) rejected output introducing `{marker}`; {GUARD_HINT}"
         );
     }
+    if may_contain_fences(req.path, req.original)
+        && fences_balanced(req.original)
+        && !fences_balanced(new_content)
+    {
+        bail!(
+            "{display}: edit safety guard (unclosed code block) rejected output that leaves a ``` block open; {GUARD_HINT}"
+        );
+    }
     if req.range.is_some() {
         return Ok(());
     }
@@ -1671,11 +1765,22 @@ pub struct EditOutcome {
     pub meta: Meta,
 }
 
-fn context_block(context: &[(&str, &str)]) -> String {
+/// The fence for every section of an edit or fill prompt.
+fn prompt_fence(context: &[(&str, &str)], original: &str, fenced: bool) -> String {
+    let bodies = context.iter().map(|(_, b)| *b);
+    let fence = fence_around(bodies.chain(std::iter::once(original)));
+    if fenced && fence.len() < 4 {
+        "`".repeat(4)
+    } else {
+        fence
+    }
+}
+
+fn context_block(context: &[(&str, &str)], fence: &str) -> String {
     let mut s = String::new();
     for (path, body) in context {
         s.push_str(&format!(
-            "Reference file `{path}` (read-only):\n```\n{body}\n```\n\n"
+            "Reference file `{path}` (read-only):\n{fence}\n{body}\n{fence}\n\n"
         ));
     }
     s
@@ -1689,6 +1794,8 @@ pub struct PreparedEdit<'a> {
     pub opts: ChatOptions,
     pub range: Option<LineRange>,
     splice: Option<Splice<'a>>,
+    /// The answer may hold Markdown fences of its own.
+    fenced: bool,
 }
 
 pub fn prepare_edit<'a>(req: &EditRequest<'a>) -> Result<PreparedEdit<'a>> {
@@ -1706,12 +1813,14 @@ pub(crate) fn prepare_edit_with_context<'a>(
 ) -> Result<PreparedEdit<'a>> {
     let display = req.path.display().to_string();
     let lang = fence_lang(req.path);
-    let ctx = context_block(context);
+    let fenced = may_contain_fences(req.path, req.original);
+    let fence = prompt_fence(context, req.original, fenced);
+    let ctx = context_block(context, &fence);
 
-    let (user, splice, budget): (String, Option<Splice<'a>>, u32) = match req.range {
+    let (mut user, splice, budget): (String, Option<Splice<'a>>, u32) = match req.range {
         None => (
             format!(
-                "{ctx}File `{display}`:\n```{lang}\n{}\n```\n\nInstruction: {}\n\n\
+                "{ctx}File `{display}`:\n{fence}{lang}\n{}\n{fence}\n\nInstruction: {}\n\n\
                  Return the entire updated file.",
                 req.original.trim_end_matches(['\r', '\n']),
                 req.instruction
@@ -1735,9 +1844,9 @@ pub(crate) fn prepare_edit_with_context<'a>(
             let budget = completion_budget(&region, 1024);
             (
                 format!(
-                    "{ctx}File `{display}`, code before the region:\n```{lang}\n{}\n```\n\n\
-                     REGION to rewrite (lines {}-{}):\n```{lang}\n{region}\n```\n\n\
-                     Code after the region:\n```{lang}\n{}\n```\n\nInstruction: {}\n\n\
+                    "{ctx}File `{display}`, code before the region:\n{fence}{lang}\n{}\n{fence}\n\n\
+                     REGION to rewrite (lines {}-{}):\n{fence}{lang}\n{region}\n{fence}\n\n\
+                     Code after the region:\n{fence}{lang}\n{}\n{fence}\n\nInstruction: {}\n\n\
                      Return only the rewritten REGION.",
                     before.join("\n"),
                     r.start,
@@ -1751,6 +1860,9 @@ pub(crate) fn prepare_edit_with_context<'a>(
         }
     };
 
+    if fenced {
+        user.push_str(&answer_fence_rule(&fence));
+    }
     let opts = ChatOptions {
         max_tokens: Some(req.max_tokens.unwrap_or(budget)),
         temperature: Some(req.temperature.unwrap_or(0.0)),
@@ -1763,6 +1875,7 @@ pub(crate) fn prepare_edit_with_context<'a>(
         opts,
         range: req.range,
         splice,
+        fenced,
     })
 }
 
@@ -1791,7 +1904,14 @@ pub(crate) async fn edit_with_context(
         )
         .into());
     }
-    let body = extract_code(&c.text);
+    let region = match &prepared.splice {
+        None => req.original.to_string(),
+        Some((before, after)) => {
+            let lines: Vec<&str> = req.original.lines().collect();
+            lines[before.len()..lines.len() - after.len()].join("\n")
+        }
+    };
+    let body = extract_file_code(&c.text, &region, prepared.fenced);
     if body.trim().is_empty() && !req.original.trim().is_empty() && prepared.splice.is_none() {
         return Err(TaskError::new(
             format!("{display}: model returned an empty file; refusing to apply"),
@@ -1853,6 +1973,7 @@ pub struct PreparedFillHole {
 pub struct PreparedFill<'a> {
     pub holes: Vec<PreparedFillHole>,
     lines: Vec<&'a str>,
+    fenced: bool,
 }
 
 pub fn prepare_fill<'a>(req: &FillRequest<'a>) -> Result<PreparedFill<'a>> {
@@ -1882,7 +2003,9 @@ pub(crate) fn prepare_fill_with_context<'a>(
     }
 
     let lang = fence_lang(req.path);
-    let ctx = context_block(context);
+    let fenced = may_contain_fences(req.path, req.original);
+    let fence = prompt_fence(context, req.original, fenced);
+    let ctx = context_block(context, &fence);
     let mut holes = Vec::with_capacity(hits.len());
     let system = compose_system(Some(FILL_SYSTEM), req.instructions, req.system)
         .expect("FILL_SYSTEM is always present");
@@ -1914,13 +2037,16 @@ pub(crate) fn prepare_fill_with_context<'a>(
         let prefix = lines[..idx].join("\n");
         let suffix = lines[idx + 1..].join("\n");
         let mut user = format!(
-            "{ctx}File `{display}`.\n\nCode BEFORE the hole:\n```{lang}\n{prefix}\n```\n\n\
-             Code AFTER the hole:\n```{lang}\n{suffix}\n```\n\n\
+            "{ctx}File `{display}`.\n\nCode BEFORE the hole:\n{fence}{lang}\n{prefix}\n{fence}\n\n\
+             Code AFTER the hole:\n{fence}{lang}\n{suffix}\n{fence}\n\n\
              The hole is at indentation {:?}.",
             indent
         );
         if let Some(h) = hint {
             user.push_str(&format!("\nWhat belongs in the hole: {h}"));
+        }
+        if fenced {
+            user.push_str(&answer_fence_rule(&fence));
         }
         let opts = ChatOptions {
             max_tokens: Some(req.max_tokens.unwrap_or(2048)),
@@ -1935,7 +2061,11 @@ pub(crate) fn prepare_fill_with_context<'a>(
             idx,
         });
     }
-    Ok(PreparedFill { holes, lines })
+    Ok(PreparedFill {
+        holes,
+        lines,
+        fenced,
+    })
 }
 
 fn aggregate_meta(completions: &[Completion]) -> Meta {
@@ -2009,6 +2139,7 @@ pub(crate) async fn fill_with_context(
     let hole_results =
         crate::ops::run_unordered_in_order(0..prepared.holes.len(), concurrency, |i| {
             let hole = &prepared.holes[i];
+            let fenced = prepared.fenced;
             let display = &display;
             let permits = permits.clone();
             async move {
@@ -2049,7 +2180,7 @@ pub(crate) async fn fill_with_context(
                         source: None,
                     };
                 }
-                let filled = extract_code(&c.text);
+                let filled = extract_file_code(&c.text, "", fenced);
                 if filled.trim().is_empty() {
                     return HoleResult {
                         completion: Some(c),
@@ -2356,6 +2487,38 @@ mod tests {
         );
         assert_eq!(strip_think("before<think>unclosed tail"), "before");
         assert_eq!(strip_think("<think>one</think>keep<think>two"), "keep");
+    }
+
+    #[test]
+    fn fenced_documents_end_at_the_last_closing_fence() {
+        let doc = "# T\n\n```\na\n```\n\n```sh\nb\n```\nend";
+        let orig = "# Old\n\n```\na\n```\n";
+        for ticks in ["```", "````"] {
+            let raw = format!("Here you go:\n{ticks}md\n{doc}\n{ticks}\nDone.");
+            assert_eq!(extract_fenced_document(&raw, orig), doc);
+        }
+        // No outer fence at all: the document is the answer.
+        assert_eq!(extract_fenced_document(doc, "# T\nold"), doc);
+        // A region that opens a block it does not close (fence split by --lines).
+        assert_eq!(
+            extract_fenced_document("````\n```sh\nls\n````", "```sh\nold"),
+            "```sh\nls"
+        );
+    }
+
+    #[test]
+    fn fences_grow_past_the_content_and_stay_at_three_for_code() {
+        assert_eq!(fence_around(["fn a() {}", "x"]), "```");
+        assert_eq!(fence_around(["a\n````md\n````"]), "`````");
+        assert_eq!(prompt_fence(&[], "no fences yet", true), "````");
+        assert!(may_contain_fences(Path::new("README.md"), "plain"));
+        assert!(may_contain_fences(
+            Path::new("a.py"),
+            "\"\"\"\n```\nx\n```\n\"\"\""
+        ));
+        assert!(!may_contain_fences(Path::new("a.rs"), "/// ```\nfn a() {}"));
+        assert!(fences_balanced("```\na\n```\n````\n```\n````"));
+        assert!(!fences_balanced("```\na\n```\n```sh\nb"));
     }
 
     #[test]

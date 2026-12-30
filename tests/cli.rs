@@ -591,6 +591,68 @@ finally:
     assert_eq!(user_prompt(&stub.last()), "say hi");
 }
 
+/// A Markdown file whose code samples use plain ``` fences, which look exactly
+/// like the end of the model's own fenced answer.
+#[test]
+fn edit_and_fill_keep_markdown_after_plain_code_blocks() {
+    let doc = "# Guide\n\nIntro.\n\n```\nnpm install\n```\n\nMiddle.\n\n```bash\nnpm test\n```\n\nThe end.\n";
+    let want = doc.replace("# Guide", "# User guide");
+    for ticks in ["```", "````"] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("README.md");
+        std::fs::write(&file, doc).unwrap();
+        let answer = format!("{ticks}markdown\n{want}{ticks}\n");
+        let stub = Stub::start(move |_, _| (200, reply(&answer)));
+        let cfg = stub_config(dir.path(), &stub.url);
+        mercury(dir.path(), &cfg)
+            .args(["edit", "README.md", "-i", "rename the heading", "--write"])
+            .assert()
+            .success();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), want);
+        let prompt = user_prompt(&stub.last()).to_string();
+        assert!(prompt.contains("````md\n# Guide"), "{prompt}");
+        assert!(
+            prompt.contains("open and close your answer with 4 backticks"),
+            "{prompt}"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("README.md");
+    std::fs::write(&file, "# Guide\n\n<!-- MERCURY:FILL usage -->\n\nEnd.\n").unwrap();
+    let stub = Stub::start(|_, _| {
+        (
+            200,
+            reply("```\nRun:\n\n```\nmake\n```\n\nThen:\n\n```\nmake test\n```\n```"),
+        )
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["fill", "README.md", "--write"])
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "# Guide\n\nRun:\n\n```\nmake\n```\n\nThen:\n\n```\nmake test\n```\n\nEnd.\n"
+    );
+}
+
+#[test]
+fn edit_refuses_to_leave_a_markdown_code_block_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("README.md");
+    let doc = "# Guide\n\n```\nnpm install\n```\n\nThe end.\n";
+    std::fs::write(&file, doc).unwrap();
+    let stub = Stub::start(|_, _| (200, reply("````\n# Guide\n\n```\nnpm install\n````")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["edit", "README.md", "-i", "x", "--write"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("unclosed code block"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), doc);
+}
+
 #[test]
 fn falls_back_when_first_provider_is_down() {
     let dir = tempfile::tempdir().unwrap();
@@ -18057,6 +18119,40 @@ mod signal_shutdown_tests {
         assert_eq!(std::fs::read_to_string(&f2).unwrap(), "orig-b\n");
         assert_eq!(std::fs::read_to_string(&f3).unwrap(), "orig-c\n");
         assert_no_mercury_tmp_files(dir.path());
+    }
+
+    /// Node-based agent hosts leave a socket open on stdin and never write to it.
+    #[test]
+    fn gen_with_prompt_skips_a_silent_socket_but_reads_one_with_data() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        let dir = tempfile::tempdir().unwrap();
+        let stub = Stub::start(|req, _| (200, reply(&format!("echo:{}", user_prompt(req)))));
+        let cfg = stub_config(dir.path(), &stub.url);
+        let run = |sent: Option<&str>| {
+            let (mut ours, theirs) = UnixStream::pair().unwrap();
+            if let Some(text) = sent {
+                ours.write_all(text.as_bytes()).unwrap();
+                ours.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+            let child = mercury_std(dir.path(), &cfg)
+                .args(["-q", "gen", "say hi"])
+                .stdin(Stdio::from(OwnedFd::from(theirs)))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let t0 = std::time::Instant::now();
+            let out = child.wait_with_output().unwrap();
+            // `ours` stays open until here, so the child never sees EOF on its own.
+            drop(ours);
+            assert!(out.status.success(), "{out:?}");
+            assert!(t0.elapsed() < Duration::from_secs(20));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert_eq!(run(None), "echo:say hi\n");
+        assert_eq!(run(Some("data")), "echo:say hi\n\ndata\n");
     }
 
     #[test]

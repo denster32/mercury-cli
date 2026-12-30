@@ -651,6 +651,96 @@ async fn read_stdin(shutdown: &ops::ShutdownRx) -> Result<String> {
     }
 }
 
+/// How long `gen PROMPT` waits for the first byte on a socket stdin.
+const SOCKET_STDIN_GRACE: Duration = Duration::from_secs(1);
+/// How long `gen PROMPT` waits on a silent pipe before saying what it waits for.
+const PIPE_STDIN_NOTICE: Duration = Duration::from_secs(3);
+
+/// Agent hosts built on Node (Claude Code among them) hand child processes an
+/// open socket as stdin and never write to it. Shell pipelines use a pipe.
+#[cfg(unix)]
+fn stdin_is_socket() -> bool {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::FileTypeExt;
+    std::io::stdin()
+        .as_fd()
+        .try_clone_to_owned()
+        .and_then(|fd| std::fs::File::from(fd).metadata())
+        .is_ok_and(|m| m.file_type().is_socket())
+}
+
+#[cfg(not(unix))]
+fn stdin_is_socket() -> bool {
+    false
+}
+
+/// Read stdin that is only *appended* to a prompt given another way. An open
+/// but silent socket is skipped after a short grace; a silent pipe is still
+/// read to the end, with a note saying why nothing is happening.
+async fn read_extra_stdin(shutdown: &ops::ShutdownRx, quiet: bool) -> Result<String> {
+    use std::io::Read;
+    if std::io::stdin().is_terminal() {
+        return Ok(String::new());
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<std::io::Result<Vec<u8>>>();
+    // A detached thread, not `tokio::io::stdin()`: a read that never returns
+    // must not keep the runtime from shutting down.
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin().lock();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let msg = match stdin.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => Ok(buf[..n].to_vec()),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => Err(e),
+            };
+            let stop = msg.is_err();
+            if tx.send(msg).is_err() || stop {
+                return;
+            }
+        }
+    });
+    let socket = stdin_is_socket();
+    let wait = if socket {
+        SOCKET_STDIN_GRACE
+    } else {
+        PIPE_STDIN_NOTICE
+    };
+    let silence = tokio::time::sleep(wait);
+    tokio::pin!(silence);
+    let mut waiting = true;
+    let mut signal = Some(shutdown.clone());
+    let mut data = Vec::new();
+    loop {
+        tokio::select! {
+            biased;
+            sig = ops::wait_for_shutdown(&mut signal) => {
+                bail!("interrupted by {}", ops::signal_label(sig));
+            }
+            chunk = rx.recv() => match chunk {
+                Some(chunk) => {
+                    waiting = false;
+                    data.extend_from_slice(&chunk?);
+                }
+                None => break,
+            },
+            () = &mut silence, if waiting => {
+                waiting = false;
+                if socket {
+                    break;
+                }
+                if !quiet {
+                    eprintln!(
+                        "mercury: waiting for piped stdin to append to the prompt (redirect from /dev/null if there is none)"
+                    );
+                }
+            }
+        }
+    }
+    String::from_utf8(data).context("stdin is not valid UTF-8")
+}
+
 struct Ctx {
     cfg: Config,
     g: Global,
@@ -2088,38 +2178,37 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                         &mut std::io::stderr(),
                     ));
                 }
-                if !std::io::stdin().is_terminal() {
-                    let stdin = read_stdin(&ctx.shutdown).await?;
-                    if stdin.trim().is_empty() {
-                        Some(file_prompt)
-                    } else {
-                        Some(format!("{file_prompt}\n\n{stdin}"))
-                    }
-                } else {
+                let stdin = read_extra_stdin(&ctx.shutdown, ctx.g.quiet).await?;
+                if stdin.trim().is_empty() {
                     Some(file_prompt)
+                } else {
+                    Some(format!("{file_prompt}\n\n{stdin}"))
                 }
             } else {
                 match prompt.as_deref() {
                     Some("-") => Some(read_stdin(&ctx.shutdown).await?),
                     None => {
-                        if !std::io::stdin().is_terminal() {
+                        if tpl_prompt.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                            let stdin = read_extra_stdin(&ctx.shutdown, ctx.g.quiet).await?;
+                            if stdin.trim().is_empty() {
+                                None
+                            } else {
+                                Some(stdin)
+                            }
+                        } else if !std::io::stdin().is_terminal() {
                             Some(read_stdin(&ctx.shutdown).await?)
                         } else {
                             None
                         }
                     }
                     Some(p) => {
-                        if !std::io::stdin().is_terminal() {
-                            let stdin = read_stdin(&ctx.shutdown).await?;
-                            if stdin.trim().is_empty() {
-                                Some(p.to_string())
-                            } else if p.trim().is_empty() {
-                                Some(stdin)
-                            } else {
-                                Some(format!("{p}\n\n{stdin}"))
-                            }
-                        } else {
+                        let stdin = read_extra_stdin(&ctx.shutdown, ctx.g.quiet).await?;
+                        if stdin.trim().is_empty() {
                             Some(p.to_string())
+                        } else if p.trim().is_empty() {
+                            Some(stdin)
+                        } else {
+                            Some(format!("{p}\n\n{stdin}"))
                         }
                     }
                 }
