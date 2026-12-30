@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use similar::TextDiff;
 use tokio::sync::Semaphore;
 
+use crate::patch;
 use crate::provider::{ChatOptions, Client, Completion, Message, StreamSink, Usage};
 use crate::UsageError;
 
@@ -23,6 +24,10 @@ const EDIT_SYSTEM: &str = "You are a precise code-editing engine called by anoth
 Apply the requested change and nothing else. Preserve formatting, comments, ordering and \
 style of untouched code exactly. Do not add explanations. Output the complete result in a \
 single fenced code block.";
+
+const PATCH_SYSTEM: &str = "You are a precise code-editing engine called by another AI agent. \
+Apply the requested change and nothing else. Keep the file's style. Answer with \
+SEARCH/REPLACE blocks only, without explanations.";
 
 const FILL_SYSTEM: &str = "You are a code infilling engine called by another AI agent. You \
 receive the code before and after a hole and write only the code that belongs in the hole, \
@@ -475,7 +480,14 @@ pub fn validate_edit_selectors(
     lines: Option<&str>,
     regex: Option<&str>,
     symbol: Option<&str>,
+    patch: bool,
 ) -> Result<()> {
+    if patch && (lines.is_some() || regex.is_some() || symbol.is_some()) {
+        return Err(UsageError::new(
+            "`patch` edits the whole file; do not combine it with `lines`, `regex`, or `symbol`",
+        )
+        .into());
+    }
     if usize::from(lines.is_some()) + usize::from(regex.is_some()) + usize::from(symbol.is_some())
         > 1
     {
@@ -530,7 +542,7 @@ pub fn resolve_edit_range_for_path(
     regex: Option<&str>,
     symbol: Option<&str>,
 ) -> Result<Option<LineRange>> {
-    validate_edit_selectors(lines, regex, symbol)?;
+    validate_edit_selectors(lines, regex, symbol, false)?;
     if let Some(spec) = lines {
         return Ok(Some(
             spec.parse::<LineRange>()
@@ -1117,10 +1129,21 @@ pub(crate) fn error_meta(err: &anyhow::Error) -> Option<&Meta> {
     err.downcast_ref::<TaskError>().map(|e| &e.meta)
 }
 
+/// The most completion tokens a request asks for unless told otherwise.
+const MAX_COMPLETION_TOKENS: u32 = 32_000;
+/// A patch holds only what changes; one longer than this is a rewrite.
+const MAX_PATCH_TOKENS: u32 = 8_192;
+
+/// Whether rewriting `original` as a whole needs more than one answer can hold.
+fn too_long_to_rewrite(original: &str) -> bool {
+    // Same estimate as `completion_budget`, without the room to grow.
+    original.len() as f64 / 3.5 > f64::from(MAX_COMPLETION_TOKENS)
+}
+
 fn completion_budget(input: &str, floor: u32) -> u32 {
     // ~3.5 chars/token, plus headroom for growth; capped to something servers accept.
     let est = (input.len() as f64 / 3.5 * 1.5) as u32 + 256;
-    est.clamp(floor, 32_000)
+    est.clamp(floor, MAX_COMPLETION_TOKENS)
 }
 
 // ---------------------------------------------------------------- gen
@@ -1622,6 +1645,9 @@ pub struct EditRequest<'a> {
     pub max_tokens: Option<u32>,
     /// Bypass post-merge safety guards (placeholder markers, truncation, dropped imports).
     pub skip_safety_guards: bool,
+    /// Ask for SEARCH/REPLACE blocks instead of the whole file. Files too long
+    /// to rewrite in one answer are patched either way.
+    pub patch: bool,
 }
 
 const GUARD_HINT: &str =
@@ -1796,6 +1822,8 @@ pub struct PreparedEdit<'a> {
     splice: Option<Splice<'a>>,
     /// The answer may hold Markdown fences of its own.
     fenced: bool,
+    /// The answer is a list of SEARCH/REPLACE blocks.
+    pub patch: bool,
 }
 
 pub fn prepare_edit<'a>(req: &EditRequest<'a>) -> Result<PreparedEdit<'a>> {
@@ -1817,7 +1845,18 @@ pub(crate) fn prepare_edit_with_context<'a>(
     let fence = prompt_fence(context, req.original, fenced);
     let ctx = context_block(context, &fence);
 
+    let patch = req.range.is_none() && (req.patch || too_long_to_rewrite(req.original));
     let (mut user, splice, budget): (String, Option<Splice<'a>>, u32) = match req.range {
+        None if patch => (
+            format!(
+                "{ctx}File `{display}`:\n{fence}{lang}\n{}\n{fence}\n\nInstruction: {}\n\n{}",
+                req.original.trim_end_matches(['\r', '\n']),
+                req.instruction,
+                patch::RULES
+            ),
+            None,
+            completion_budget(req.original, 1024).min(MAX_PATCH_TOKENS),
+        ),
         None => (
             format!(
                 "{ctx}File `{display}`:\n{fence}{lang}\n{}\n{fence}\n\nInstruction: {}\n\n\
@@ -1860,7 +1899,7 @@ pub(crate) fn prepare_edit_with_context<'a>(
         }
     };
 
-    if fenced {
+    if fenced && !patch {
         user.push_str(&answer_fence_rule(&fence));
     }
     let opts = ChatOptions {
@@ -1868,14 +1907,19 @@ pub(crate) fn prepare_edit_with_context<'a>(
         temperature: Some(req.temperature.unwrap_or(0.0)),
         ..Default::default()
     };
-    let system = compose_system(Some(EDIT_SYSTEM), req.instructions, req.system)
-        .expect("EDIT_SYSTEM is always present");
+    let system = compose_system(
+        Some(if patch { PATCH_SYSTEM } else { EDIT_SYSTEM }),
+        req.instructions,
+        req.system,
+    )
+    .expect("the base system prompt is always present");
     Ok(PreparedEdit {
         messages: vec![Message::system(system), Message::user(user)],
         opts,
         range: req.range,
         splice,
         fenced,
+        patch,
     })
 }
 
@@ -1895,6 +1939,9 @@ pub(crate) async fn edit_with_context(
 ) -> Result<EditOutcome> {
     let display = req.path.display().to_string();
     let prepared = prepare_edit_with_context(req, context)?;
+    if prepared.patch {
+        return patch_edit(client, req, prepared).await;
+    }
     let c = client.chat(&prepared.messages, &prepared.opts).await?;
     let meta = Meta::from(&c);
     if c.truncated() {
@@ -1938,6 +1985,77 @@ pub(crate) async fn edit_with_context(
         }
     }
     Ok(EditOutcome { new_content, meta })
+}
+
+/// Apply a SEARCH/REPLACE answer. A block that does not fit the file gets one
+/// more try, with the reason, before the edit fails.
+async fn patch_edit(
+    client: &Client,
+    req: &EditRequest<'_>,
+    prepared: PreparedEdit<'_>,
+) -> Result<EditOutcome> {
+    let display = req.path.display();
+    let mut messages = prepared.messages;
+    let mut completions: Vec<Completion> = Vec::new();
+    loop {
+        let c = match client.chat(&messages, &prepared.opts).await {
+            Ok(c) => c,
+            Err(e) if completions.is_empty() => return Err(e.into()),
+            Err(e) => {
+                return Err(TaskError::new(format!("{e:#}"), aggregate_meta(&completions)).into())
+            }
+        };
+        let answer = strip_think(&c.text);
+        let truncated = c.truncated();
+        completions.push(c);
+        if truncated {
+            return Err(TaskError::truncated(
+                format!("{display}: model output was cut off (finish_reason=length); file left untouched. Raise --max-tokens, or narrow the edit with --lines, --regex, or --symbol."),
+                aggregate_meta(&completions),
+            )
+            .into());
+        }
+        let applied = patch::parse(&answer).and_then(|blocks| {
+            if blocks.is_empty() {
+                Ok(None)
+            } else {
+                patch::apply(req.original, &blocks).map(Some)
+            }
+        });
+        let meta = aggregate_meta(&completions);
+        match applied {
+            Ok(None) => {
+                return Ok(EditOutcome {
+                    new_content: req.original.to_string(),
+                    meta,
+                })
+            }
+            Ok(Some(text)) => {
+                let eol = detect_line_ending(req.original);
+                let new_content =
+                    match_trailing_newline(req.original, normalize_line_endings(&text, eol));
+                if !req.skip_safety_guards {
+                    if let Err(e) = check_edit_guards(req, &new_content) {
+                        return Err(TaskError::new(format!("{e:#}"), meta).into());
+                    }
+                }
+                return Ok(EditOutcome { new_content, meta });
+            }
+            Err(e) if completions.len() == 1 => {
+                messages.push(Message::assistant(answer));
+                messages.push(Message::user(format!(
+                    "That could not be applied: {e}. Send all the blocks again, corrected."
+                )));
+            }
+            Err(e) => {
+                return Err(TaskError::new(
+                    format!("{display}: could not apply the model's patch: {e}; file left untouched. Try --lines, --regex, or --symbol."),
+                    meta,
+                )
+                .into())
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- fill
@@ -2560,6 +2678,7 @@ mod tests {
                 temperature: None,
                 max_tokens: None,
                 skip_safety_guards: false,
+                patch: false,
             },
         )
         .await
@@ -2588,6 +2707,7 @@ mod tests {
                 temperature: None,
                 max_tokens: None,
                 skip_safety_guards: false,
+                patch: false,
             },
         )
         .await
@@ -2870,10 +2990,10 @@ class Loader:
 
     #[test]
     fn validate_edit_selectors_allows_zero_or_one_and_rejects_conflicts() {
-        assert!(validate_edit_selectors(None, None, None).is_ok());
-        assert!(validate_edit_selectors(Some("1:2"), None, None).is_ok());
-        assert!(validate_edit_selectors(None, Some("foo"), None).is_ok());
-        assert!(validate_edit_selectors(None, None, Some("bar")).is_ok());
+        assert!(validate_edit_selectors(None, None, None, false).is_ok());
+        assert!(validate_edit_selectors(Some("1:2"), None, None, false).is_ok());
+        assert!(validate_edit_selectors(None, Some("foo"), None, false).is_ok());
+        assert!(validate_edit_selectors(None, None, Some("bar"), false).is_ok());
 
         for (lines, regex, symbol) in [
             (Some("1:2"), Some("foo"), None),
@@ -2881,7 +3001,7 @@ class Loader:
             (None, Some("foo"), Some("bar")),
             (Some("1:2"), Some("foo"), Some("bar")),
         ] {
-            let err = validate_edit_selectors(lines, regex, symbol).unwrap_err();
+            let err = validate_edit_selectors(lines, regex, symbol, false).unwrap_err();
             assert!(err.chain().any(|c| c.is::<UsageError>()));
             assert_eq!(
                 err.to_string(),
@@ -2898,7 +3018,7 @@ class Loader:
             (None, None, Some(""), "symbol name cannot be empty"),
             (None, None, Some("   "), "symbol name cannot be empty"),
         ] {
-            let err = validate_edit_selectors(lines, regex, symbol).unwrap_err();
+            let err = validate_edit_selectors(lines, regex, symbol, false).unwrap_err();
             assert!(
                 err.chain().any(|c| c.is::<UsageError>()),
                 "expected UsageError for ({lines:?}, {regex:?}, {symbol:?}), got: {err:#}"
@@ -3534,6 +3654,7 @@ export function target() {
             temperature: None,
             max_tokens: None,
             skip_safety_guards,
+            patch: false,
         }
     }
 
@@ -4068,6 +4189,7 @@ export function target() {
             temperature: None,
             max_tokens: None,
             skip_safety_guards: false,
+            patch: false,
         })
         .unwrap();
         assert_eq!(base_edit.messages[0].content, EDIT_SYSTEM);
@@ -4083,6 +4205,7 @@ export function target() {
             temperature: None,
             max_tokens: None,
             skip_safety_guards: false,
+            patch: false,
         })
         .unwrap();
         assert_eq!(

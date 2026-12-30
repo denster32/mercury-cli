@@ -51,6 +51,8 @@ enum RawJob {
         overrides: ExecOverrides,
         #[serde(default)]
         skip_safety_guards: bool,
+        #[serde(default)]
+        patch: bool,
     },
     Fill {
         #[serde(default)]
@@ -105,6 +107,7 @@ pub(crate) const EDIT_JOB_KEYS: &[&str] = &[
     "system",
     "no_instructions",
     "skip_safety_guards",
+    "patch",
 ];
 
 pub(crate) const FILL_JOB_KEYS: &[&str] = &[
@@ -318,13 +321,19 @@ async fn parse_job_value(
             no_instructions,
             overrides,
             skip_safety_guards,
+            patch,
         } => {
             validate_job_overrides(&overrides)?;
             if instruction.trim().is_empty() {
                 return Err(UsageError::new(format!("{label}: empty instruction")).into());
             }
-            tasks::validate_edit_selectors(lines.as_deref(), regex.as_deref(), symbol.as_deref())
-                .map_err(|e| UsageError::new(format!("{label}: {e}")))?;
+            tasks::validate_edit_selectors(
+                lines.as_deref(),
+                regex.as_deref(),
+                symbol.as_deref(),
+                patch,
+            )
+            .map_err(|e| UsageError::new(format!("{label}: {e}")))?;
             ops::validate_context_globs(
                 &context,
                 ops::ContextOptions {
@@ -345,6 +354,7 @@ async fn parse_job_value(
                         system,
                         no_instructions,
                         skip_safety_guards,
+                        patch,
                     },
                 },
                 context,
@@ -1675,6 +1685,7 @@ mod tests {
                         system: None,
                         no_instructions: false,
                         skip_safety_guards: false,
+                        patch: false,
                     },
                 },
                 context: Vec::new(),
@@ -1920,6 +1931,7 @@ mod tests {
                 job: FileJob {
                     task: FileTask::Edit {
                         skip_safety_guards: false,
+                        patch: false,
                         ..
                     },
                     ..
@@ -1933,6 +1945,7 @@ mod tests {
                 job: FileJob {
                     task: FileTask::Edit {
                         skip_safety_guards: true,
+                        patch: false,
                         ..
                     },
                     ..
@@ -1978,6 +1991,7 @@ mod tests {
                     no_instructions: false,
                     overrides: overrides.clone(),
                     skip_safety_guards: true,
+                    patch: false,
                 },
                 EDIT_JOB_KEYS,
             ),

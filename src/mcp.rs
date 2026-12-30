@@ -405,6 +405,8 @@ struct EditArgs {
     #[serde(default)]
     skip_safety_guards: bool,
     #[serde(default)]
+    patch: bool,
+    #[serde(default)]
     require_clean_git: bool,
     #[serde(default)]
     auto_commit: Option<bool>,
@@ -538,6 +540,7 @@ impl ToolArgs for EditArgs {
         "system",
         "no_instructions",
         "skip_safety_guards",
+        "patch",
         "require_clean_git",
         "auto_commit",
         "commit_message",
@@ -1112,6 +1115,7 @@ async fn call_tool(
                 parsed.lines.as_deref(),
                 parsed.regex.as_deref(),
                 parsed.symbol.as_deref(),
+                parsed.patch,
             )
             .map_err(McpError::InvalidParams)?;
             tasks::validate_lines_target_count(parsed.lines.as_deref(), parsed.files.len())
@@ -1148,6 +1152,7 @@ async fn call_tool(
                 system: parsed.system,
                 no_instructions: parsed.no_instructions,
                 skip_safety_guards: parsed.skip_safety_guards,
+                patch: parsed.patch,
             };
             run_file_tool(
                 &resolved.client,
@@ -2502,6 +2507,7 @@ mod tests {
                 overrides: overrides.clone(),
                 verify: verify.clone(),
                 skip_safety_guards: true,
+                patch: false,
                 require_clean_git: true,
                 auto_commit: Some(true),
                 commit_message: Some("custom commit".into()),

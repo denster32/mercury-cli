@@ -92,6 +92,7 @@ fn selectors() -> Value {
         "lines": {"type": "string", "description": "Rewrite only START:END (1-based, inclusive)."},
         "symbol": {"type": "string", "description": "Rewrite only this function, class or type."},
         "regex": {"type": "string", "description": "Rewrite only the lines around this unique match."},
+        "patch": flag("Have the model return only the changed lines: cheaper on long files."),
         "skip_safety_guards": flag("Allow large deletions and removed imports.")
     })
 }
