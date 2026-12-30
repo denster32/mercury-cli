@@ -3481,8 +3481,46 @@ fn mcp_concurrent_same_file_edits_preserve_both_updates() {
     assert!(final_text.contains("three\n"), "final={final_text:?}");
 }
 
+/// Somebody saves the file while the model is still working on it.
 #[test]
-fn mcp_concurrent_verify_calls_serialize_and_rollback_cleanly() {
+fn a_file_changed_during_the_model_call_is_not_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let mine = dir.path().join("mine.txt");
+    let other = dir.path().join("other.txt");
+    std::fs::write(&mine, "old\n").unwrap();
+    std::fs::write(&other, "old\n").unwrap();
+    let target = mine.clone();
+    let stub = Stub::start(move |req, _| {
+        if user_prompt(req).contains("`mine.txt`") {
+            std::fs::write(&target, "typed by hand\n").unwrap();
+        }
+        (200, reply("```\nnew\n```"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "edit",
+            "mine.txt",
+            "other.txt",
+            "-i",
+            "x",
+            "--write",
+            "--json",
+        ])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["files"][0]["error_code"], "file_changed");
+    assert_eq!(v["files"][0]["retryable"], true);
+    assert_eq!(v["files"][0]["written"], false);
+    assert_eq!(std::fs::read_to_string(&mine).unwrap(), "typed by hand\n");
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "new\n");
+}
+
+#[test]
+fn mcp_concurrent_verify_calls_share_model_time_but_not_the_check() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let dir = tempfile::tempdir().unwrap();
@@ -3496,7 +3534,13 @@ fn mcp_concurrent_verify_calls_serialize_and_rollback_cleanly() {
     let stub = Stub::start_concurrent(move |_, _| {
         let now = a.fetch_add(1, Ordering::SeqCst) + 1;
         m.fetch_max(now, Ordering::SeqCst);
-        thread::sleep(Duration::from_millis(60));
+        // Answer once both calls are waiting for the model (or after a while).
+        for _ in 0..200 {
+            if m.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
         a.fetch_sub(1, Ordering::SeqCst);
         (200, reply("```\nupdated\n```"))
     });
@@ -3535,8 +3579,8 @@ fn mcp_concurrent_verify_calls_serialize_and_rollback_cleanly() {
     assert_eq!(replies.len(), 2);
     assert_eq!(
         max_active.load(Ordering::SeqCst),
-        1,
-        "concurrent verify calls must not overlap"
+        2,
+        "calls on different files must wait for the model side by side"
     );
 
     let by_id = |id: i64| replies.iter().find(|r| r["id"] == id).unwrap();
@@ -3566,7 +3610,7 @@ fn mcp_concurrent_verify_calls_serialize_and_rollback_cleanly() {
 }
 
 #[test]
-fn mcp_concurrent_batch_verify_serializes_with_edit_write() {
+fn mcp_concurrent_batch_verify_and_edit_share_model_time() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let dir = tempfile::tempdir().unwrap();
@@ -3580,7 +3624,13 @@ fn mcp_concurrent_batch_verify_serializes_with_edit_write() {
     let stub = Stub::start_concurrent(move |_, _| {
         let now = a.fetch_add(1, Ordering::SeqCst) + 1;
         m.fetch_max(now, Ordering::SeqCst);
-        thread::sleep(Duration::from_millis(60));
+        // Answer once both calls are waiting for the model (or after a while).
+        for _ in 0..200 {
+            if m.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
         a.fetch_sub(1, Ordering::SeqCst);
         (200, reply("```\nupdated\n```"))
     });
@@ -3610,8 +3660,8 @@ fn mcp_concurrent_batch_verify_serializes_with_edit_write() {
     assert_eq!(replies.len(), 2);
     assert_eq!(
         max_active.load(Ordering::SeqCst),
-        1,
-        "mercury_batch with verify must serialize against concurrent mercury_edit write"
+        2,
+        "calls on different files must wait for the model side by side"
     );
 
     let by_id = |id: i64| replies.iter().find(|r| r["id"] == id).unwrap();

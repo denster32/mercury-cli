@@ -341,6 +341,32 @@ pub struct RunOptions {
     pub undo: bool,
     pub undo_command: Option<String>,
     pub shutdown: Option<ShutdownRx>,
+    /// Taken after the model has answered, for writing and checking only.
+    pub commit_gate: Option<CommitGate>,
+}
+
+/// Orders the write phase of concurrent runs in one process (`mercury mcp`).
+#[derive(Debug, Clone)]
+pub struct CommitGate {
+    pub lock: Arc<tokio::sync::RwLock<()>>,
+    /// Nobody else may write while this run writes and verifies.
+    pub exclusive: bool,
+}
+
+enum GateGuard {
+    Exclusive(#[allow(dead_code)] tokio::sync::OwnedRwLockWriteGuard<()>),
+    Shared(#[allow(dead_code)] tokio::sync::OwnedRwLockReadGuard<()>),
+}
+
+impl CommitGate {
+    async fn enter(&self) -> GateGuard {
+        let lock = Arc::clone(&self.lock);
+        if self.exclusive {
+            GateGuard::Exclusive(lock.write_owned().await)
+        } else {
+            GateGuard::Shared(lock.read_owned().await)
+        }
+    }
 }
 
 impl RunOptions {
@@ -1690,22 +1716,6 @@ async fn commit_staged_writes(
     .await
 }
 
-/// Write only the selected staged file changes atomically, run post-write
-/// verification if enabled and at least one file was written, roll back every
-/// written file on verification failure, and update each `FileReport`.
-pub async fn commit_selected_writes(
-    entries: &mut [(&Path, &mut FileReport)],
-    selected: &[bool],
-    opts: &RunOptions,
-) -> PostWriteOutcome {
-    let mut commit_opts = opts.clone();
-    commit_opts.write = true;
-    commit_staged_writes_with(entries, &commit_opts, Some(selected), |path, content| {
-        Box::pin(write_atomic(path, content))
-    })
-    .await
-}
-
 async fn save_undo_snapshot_entries(
     command: &str,
     snapshot_entries: Vec<crate::undo::UndoFileEntry>,
@@ -1969,6 +1979,13 @@ where
 {
     if !opts.write || opts.dry_run {
         return PostWriteOutcome::default();
+    }
+    let _gate = match &opts.commit_gate {
+        Some(gate) => Some(gate.enter().await),
+        None => None,
+    };
+    for t in targets.iter_mut() {
+        refuse_stale_write(t.path, t.report).await;
     }
 
     if (opts.verify_retries == 0 && !opts.keep_passing) || opts.verify.is_none() {
@@ -2385,6 +2402,29 @@ where
         commit,
         commit_error,
         undo_saved,
+    }
+}
+
+/// The edit was made from `report.original()`. If the file has changed since,
+/// writing would throw somebody's work away, so mark the report failed instead.
+async fn refuse_stale_write(path: &Path, report: &mut FileReport) {
+    if !report.ok || !report.changed {
+        return;
+    }
+    let Some(original) = report.original() else {
+        return;
+    };
+    let same = match tokio::fs::read(path).await {
+        Ok(now) => now == original.as_bytes(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    };
+    if !same {
+        report.ok = false;
+        report.error = Some(format!(
+            "{}: changed on disk while the model was working; left as it is, run again",
+            report.path
+        ));
+        report.error_info = Some(crate::ErrorInfo::new("file_changed", true));
     }
 }
 
@@ -6911,100 +6951,6 @@ mod order_tests {
                 );
             }
         }
-    }
-
-    #[tokio::test]
-    async fn commit_selected_writes_writes_only_approved_and_rolls_back_on_verify_failure() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = dir.path().join("a.rs");
-        let b = dir.path().join("b.rs");
-        let c = dir.path().join("c.rs");
-        std::fs::write(&a, "orig-a\n").unwrap();
-        std::fs::write(&b, "orig-b\n").unwrap();
-        std::fs::write(&c, "orig-c\n").unwrap();
-
-        let make = |p: &Path, orig: &str, new: &str| FileReport {
-            path: p.display().to_string(),
-            ok: true,
-            changed: true,
-            written: false,
-            reverted: false,
-            diff: String::new(),
-            error: None,
-            error_info: None,
-            meta: None,
-            dry_run: None,
-            new_content: Some(new.to_string()),
-            original: Some(orig.to_string()),
-        };
-
-        // 1. Declining all files skips --verify and leaves disk untouched.
-        let mut ra = make(&a, "orig-a\n", "new-a\n");
-        let mut rb = make(&b, "orig-b\n", "new-b\n");
-        let mut entries = vec![(a.as_path(), &mut ra), (b.as_path(), &mut rb)];
-        let opts_fail_verify = RunOptions {
-            concurrency: 2,
-            verify: Some("exit 1".into()),
-            verify_timeout: Duration::from_secs(10),
-            ..Default::default()
-        };
-        let verify = commit_selected_writes(&mut entries, &[false, false], &opts_fail_verify)
-            .await
-            .verify;
-        assert!(verify.is_none(), "verify must not run when nothing written");
-        assert!(!ra.written && !ra.reverted);
-        assert!(!rb.written && !rb.reverted);
-        assert_eq!(std::fs::read_to_string(&a).unwrap(), "orig-a\n");
-        assert_eq!(std::fs::read_to_string(&b).unwrap(), "orig-b\n");
-
-        // 2. Approving a and c (skipping b) without verify writes only a and c.
-        let mut ra = make(&a, "orig-a\n", "new-a\n");
-        let mut rb = make(&b, "orig-b\n", "new-b\n");
-        let mut rc = make(&c, "orig-c\n", "new-c\n");
-        let mut entries = vec![
-            (a.as_path(), &mut ra),
-            (b.as_path(), &mut rb),
-            (c.as_path(), &mut rc),
-        ];
-        let opts_no_verify = RunOptions {
-            concurrency: 2,
-            ..Default::default()
-        };
-        assert!(
-            commit_selected_writes(&mut entries, &[true, false, true], &opts_no_verify)
-                .await
-                .verify
-                .is_none()
-        );
-        assert!(ra.written && !rb.written && rc.written);
-        assert_eq!(std::fs::read_to_string(&a).unwrap(), "new-a\n");
-        assert_eq!(std::fs::read_to_string(&b).unwrap(), "orig-b\n");
-        assert_eq!(std::fs::read_to_string(&c).unwrap(), "new-c\n");
-
-        // Reset disk for rollback test.
-        std::fs::write(&a, "orig-a\n").unwrap();
-        std::fs::write(&c, "orig-c\n").unwrap();
-
-        // 3. Approving a and c with failing verify rolls back only a and c.
-        let mut ra = make(&a, "orig-a\n", "new-a\n");
-        let mut rb = make(&b, "orig-b\n", "new-b\n");
-        let mut rc = make(&c, "orig-c\n", "new-c\n");
-        let mut entries = vec![
-            (a.as_path(), &mut ra),
-            (b.as_path(), &mut rb),
-            (c.as_path(), &mut rc),
-        ];
-        let verify = commit_selected_writes(&mut entries, &[true, false, true], &opts_fail_verify)
-            .await
-            .verify
-            .expect("verify report");
-        assert!(!verify.passed);
-        assert!(!ra.written && ra.reverted);
-        assert!(!rb.written && !rb.reverted);
-        assert!(!rc.written && rc.reverted);
-        assert_eq!(std::fs::read_to_string(&a).unwrap(), "orig-a\n");
-        assert_eq!(std::fs::read_to_string(&b).unwrap(), "orig-b\n");
-        assert_eq!(std::fs::read_to_string(&c).unwrap(), "orig-c\n");
     }
 
     #[tokio::test]

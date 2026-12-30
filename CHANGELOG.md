@@ -54,6 +54,7 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ### Changed
 
+- Concurrent MCP writes with `verify` wait for the model side by side and only take turns writing and checking. Before, each call held the whole workspace from start to finish.
 - `--verify-retries` re-prompts only the files the failing check names, instead of every file in the run. It still sends all of them when the output names none.
 - The MCP tool list is about half its former size: shorter descriptions, one flat `mercury_batch` job schema instead of three `oneOf` variants, and one advertised name per argument. The older names `context_files`, `code_only` and `file` still work. Tool results repeat their report as compact instead of indented JSON text.
 - Extended `CommandCapabilities` to all 15 global flags across all 13 subcommands: subcommand `--help` and shell completions now advertise only supported flags, and explicitly passing an unsupported flag on the command line exits with code `2` while ambient environment variables (`MERCURY_PROVIDER`, `MERCURY_MODEL`, `MERCURY_PROFILE`, `MERCURY_VERBOSE`) no longer break unrelated subcommands.
@@ -72,6 +73,7 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ### Fixed
 
+- A file that changed on disk while the model was working is no longer overwritten. It is left as it is and reported with `error_code: "file_changed"`, which matters most for `fill --watch --write` while you keep typing.
 - On Windows, two mercury processes saving chat history at the same moment no longer fail with "access denied" on the lock file.
 - `edit` and `fill` no longer cut Markdown files (or any file that contains ``` lines) off at the first plain code block. The model's answer was read up to the first bare ```, so everything after it was dropped, and written with `--write` when less than 60% of the file was lost. Prompts for such files now use a longer fence, and an edit that would leave a code block open is refused.
 - `gen PROMPT` no longer hangs when stdin is an open socket nobody writes to, which is what Node-based agent hosts such as Claude Code hand to child processes. It waits one second for data, then goes on. A silent pipe is still read to the end, with a note on stderr after three seconds.
