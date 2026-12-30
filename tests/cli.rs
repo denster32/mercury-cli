@@ -1023,6 +1023,67 @@ fn mcp_server_lists_and_calls_tools() {
 }
 
 #[test]
+fn mcp_diff_stat_returns_line_counts_instead_of_diffs() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```\nONE\ntwo\nthree\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let call = |id: u32, name: &str, args: Value| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": name, "arguments": args}})
+        .to_string()
+    };
+    let job = json!({"op": "edit", "file": "a.txt", "instruction": "x"});
+    let input = [
+        call(
+            1,
+            "mercury_edit",
+            json!({"files": ["a.txt"], "instruction": "x", "diff": "stat"}),
+        ),
+        call(2, "mercury_batch", json!({"jobs": [job], "diff": "stat"})),
+        call(
+            3,
+            "mercury_edit",
+            json!({"files": ["a.txt"], "instruction": "x"}),
+        ),
+        call(
+            4,
+            "mercury_edit",
+            json!({"files": ["a.txt"], "instruction": "x", "diff": "none"}),
+        ),
+    ]
+    .join("\n");
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let by_id = |id: u32| replies.iter().find(|r| r["id"] == id).unwrap();
+    for (id, list) in [(1, "files"), (2, "results")] {
+        let entry = &by_id(id)["result"]["structuredContent"][list][0];
+        assert!(entry.get("diff").is_none(), "{entry}");
+        assert_eq!((&entry["added"], &entry["removed"]), (&json!(2), &json!(1)));
+    }
+    let full = &by_id(3)["result"];
+    assert!(full["structuredContent"]["files"][0]["diff"].is_string());
+    // The text copy is the same report, without indentation.
+    let text = full["content"][0]["text"].as_str().unwrap();
+    assert!(!text.contains('\n'));
+    assert_eq!(
+        serde_json::from_str::<Value>(text).unwrap(),
+        full["structuredContent"]
+    );
+    assert_eq!(by_id(4)["error"]["code"], -32602);
+}
+
+#[test]
 fn mcp_verify_implies_write_and_rolls_back_on_failure() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("fail.txt"), "orig\n").unwrap();
@@ -1655,7 +1716,7 @@ fn mcp_supports_fill_generate_and_batch_options_and_verify_implies_write() {
     let tools = replies[0]["result"]["tools"].as_array().unwrap();
     let fill_props = &tools[1]["inputSchema"]["properties"];
     assert!(fill_props.get("verify").is_some());
-    assert!(fill_props.get("context_files").is_some());
+    assert!(fill_props.get("context").is_some());
     assert!(fill_props.get("max_tokens").is_some());
     assert!(tools[2]["inputSchema"]["properties"]
         .get("max_tokens")
@@ -3911,7 +3972,7 @@ fn mcp_rejects_unknown_mistyped_and_non_object_arguments_before_provider_call() 
 }
 
 #[test]
-fn mcp_batch_supports_fail_fast_no_instructions_oneof_schema_and_jobs_index_errors() {
+fn mcp_batch_supports_fail_fast_no_instructions_job_schema_and_jobs_index_errors() {
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::start(|body, _| {
         if body.to_string().contains("FAIL_TRIGGER") {
@@ -3964,7 +4025,7 @@ fn mcp_batch_supports_fail_fast_no_instructions_oneof_schema_and_jobs_index_erro
             .unwrap_or_else(|| panic!("missing reply id {id} in {replies:?}"))
     };
 
-    // 1. tools/list exposes fail_fast, no_instructions, and jobs.items.oneOf
+    // 1. tools/list exposes fail_fast, no_instructions, and the job schema
     let batch_tool = reply_of(1)["result"]["tools"]
         .as_array()
         .unwrap()
@@ -3975,7 +4036,10 @@ fn mcp_batch_supports_fail_fast_no_instructions_oneof_schema_and_jobs_index_erro
     assert_eq!(props["fail_fast"]["type"], "boolean");
     assert_eq!(props["no_instructions"]["type"], "boolean");
     assert_eq!(props["jobs"]["items"]["type"], "object");
-    assert_eq!(props["jobs"]["items"]["oneOf"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        props["jobs"]["items"]["properties"]["op"]["enum"],
+        json!(["edit", "fill", "gen"])
+    );
 
     // 2. no_instructions: true omitted GLOBAL_INSTR_TOKEN
     assert_eq!(reply_of(2)["result"]["isError"], false);
@@ -8731,6 +8795,29 @@ fn docs_mcp_tool_schemas_match_tools_list() {
     let guide = std::fs::read_to_string(&guide_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", guide_path.display()));
 
+    fn table_params(section: &str) -> std::collections::BTreeSet<&str> {
+        section
+            .lines()
+            .filter_map(|line| {
+                let rest = line.trim().strip_prefix("| `")?;
+                Some(&rest[..rest.find("` |")?])
+            })
+            .collect()
+    }
+    // Parameters several tools take are described once.
+    let shared = table_params(
+        extract_markdown_section(&guide, "#### Shared parameters")
+            .expect("docs/AGENT_GUIDE.md is missing `#### Shared parameters`"),
+    );
+    let all: std::collections::BTreeSet<&str> = tools
+        .iter()
+        .flat_map(|t| t["inputSchema"]["properties"].as_object().unwrap().keys())
+        .map(String::as_str)
+        .collect();
+    for param in &shared {
+        assert!(all.contains(param), "no tool takes shared `{param}`");
+    }
+
     for tool in tools {
         let name = tool["name"].as_str().expect("tool must have a string name");
         let heading = format!("#### `{name}`");
@@ -8738,14 +8825,7 @@ fn docs_mcp_tool_schemas_match_tools_list() {
             panic!("docs/AGENT_GUIDE.md is missing a section headed `{heading}`")
         });
 
-        let documented: std::collections::BTreeSet<&str> = section
-            .lines()
-            .filter_map(|line| {
-                let rest = line.trim().strip_prefix("| `")?;
-                let end = rest.find("` |")?;
-                Some(&rest[..end])
-            })
-            .collect();
+        let documented = table_params(section);
 
         let properties = tool["inputSchema"]["properties"]
             .as_object()
@@ -8753,7 +8833,7 @@ fn docs_mcp_tool_schemas_match_tools_list() {
 
         for param in properties.keys() {
             assert!(
-                documented.contains(param.as_str()),
+                documented.contains(param.as_str()) || shared.contains(param.as_str()),
                 "docs/AGENT_GUIDE.md is missing MCP parameter `{param}` in the `{name}` table"
             );
         }
