@@ -3611,6 +3611,163 @@ fn a_file_changed_during_the_model_call_is_not_overwritten() {
     assert_eq!(std::fs::read_to_string(&other).unwrap(), "new\n");
 }
 
+/// A running `mercury mcp` to talk to line by line.
+struct McpSession {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    lines: std::sync::mpsc::Receiver<Value>,
+}
+
+impl McpSession {
+    fn start(dir: &Path, cfg: &Path) -> Self {
+        let state = dir.join(".state");
+        let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("mercury"))
+            .current_dir(dir)
+            .env("XDG_STATE_HOME", state)
+            .arg("--config")
+            .arg(cfg)
+            .arg("mcp")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let (tx, lines) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for line in stdout.lines().map_while(Result::ok) {
+                if tx.send(serde_json::from_str(&line).unwrap()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            stdin,
+            lines,
+        }
+    }
+
+    fn send(&mut self, msg: &Value) {
+        writeln!(self.stdin, "{msg}").unwrap();
+    }
+
+    fn next(&self) -> Value {
+        self.lines.recv_timeout(Duration::from_secs(20)).unwrap()
+    }
+
+    /// Everything still to come once stdin is closed.
+    fn finish(mut self) -> Vec<Value> {
+        drop(self.stdin);
+        let rest = self.lines.iter().collect();
+        assert!(self.child.wait().unwrap().success());
+        rest
+    }
+}
+
+#[test]
+fn mcp_cancelled_calls_write_nothing_and_get_no_reply() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["slow.txt", "checked.txt"] {
+        std::fs::write(dir.path().join(name), "old\n").unwrap();
+    }
+    let release = Arc::new(AtomicBool::new(false));
+    let gate = Arc::clone(&release);
+    let stub = Stub::start_concurrent(move |req, _| {
+        if user_prompt(req).contains("`slow.txt`") {
+            for _ in 0..400 {
+                if gate.load(Ordering::SeqCst) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+        (200, reply("```\nnew\n```"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let mut mcp = McpSession::start(dir.path(), &cfg);
+    let edit = |id: u32, args: Value| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "mercury_edit", "arguments": args}})
+    };
+    let cancel = |id: u32| {
+        json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": {"requestId": id}})
+    };
+
+    // While the model is thinking.
+    mcp.send(&edit(
+        1,
+        json!({"files": ["slow.txt"], "instruction": "x", "write": true}),
+    ));
+    while stub.requests.lock().unwrap().is_empty() {
+        thread::sleep(Duration::from_millis(10));
+    }
+    mcp.send(&cancel(1));
+
+    // While the check is running: the write has happened and must be undone.
+    #[cfg(unix)]
+    {
+        let check = "touch started && sleep 30";
+        mcp.send(&edit(
+            2,
+            json!({"files": ["checked.txt"], "instruction": "x", "verify": check}),
+        ));
+        while !dir.path().join("started").exists() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        mcp.send(&cancel(2));
+    }
+
+    // Cancelling something unknown is harmless, and the server is still there.
+    mcp.send(&cancel(99));
+    mcp.send(&json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}));
+    assert_eq!(mcp.next()["id"], 3);
+    let rest = mcp.finish();
+    release.store(true, Ordering::SeqCst);
+    assert!(rest.is_empty(), "{rest:?}");
+    for name in ["slow.txt", "checked.txt"] {
+        let text = std::fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!(text, "old\n", "{name}");
+    }
+}
+
+#[test]
+fn mcp_edit_and_batch_report_progress_per_file() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..3 {
+        std::fs::write(dir.path().join(format!("f{i}.txt")), "old\n").unwrap();
+    }
+    let stub = Stub::start(|_, _| (200, reply("```\nnew\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let mut mcp = McpSession::start(dir.path(), &cfg);
+    let jobs: Vec<Value> = (0..3)
+        .map(|i| json!({"op": "edit", "file": format!("f{i}.txt"), "instruction": "x"}))
+        .collect();
+    for (name, args) in [
+        (
+            "mercury_edit",
+            json!({"files": ["f0.txt", "f1.txt", "missing.txt"], "instruction": "x"}),
+        ),
+        ("mercury_batch", json!({"jobs": jobs})),
+    ] {
+        mcp.send(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": args, "_meta": {"progressToken": name}}}));
+        for done in 1..=3 {
+            let note = mcp.next();
+            assert_eq!(note["method"], "notifications/progress", "{note}");
+            assert_eq!(note["params"]["progressToken"], name);
+            assert_eq!(note["params"]["progress"], done);
+            assert_eq!(note["params"]["total"], 3);
+        }
+        assert_eq!(mcp.next()["id"], 1);
+    }
+    assert!(mcp.finish().is_empty());
+}
+
 #[test]
 fn mcp_concurrent_verify_calls_share_model_time_but_not_the_check() {
     use std::sync::atomic::{AtomicUsize, Ordering};

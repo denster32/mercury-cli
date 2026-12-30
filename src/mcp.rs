@@ -17,7 +17,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::{mpsc, Mutex, Notify, OwnedMutexGuard, OwnedRwLockWriteGuard, RwLock, Semaphore};
+use tokio::sync::{
+    mpsc, watch, Mutex, Notify, OwnedMutexGuard, OwnedRwLockWriteGuard, RwLock, Semaphore,
+};
 use tokio::task::JoinSet;
 
 use crate::batch;
@@ -833,6 +835,32 @@ async fn run_progress_forwarder(
     }
 }
 
+type OnProgress = Box<dyn FnMut(ops::ProgressEvent) + Send>;
+
+impl ProgressEmitter {
+    /// One note per finished file or job. A client that does not read its
+    /// pipe loses notes rather than holding up the work.
+    fn into_job_callback(self) -> OnProgress {
+        Box::new(move |event| {
+            let failed = match event.failed {
+                0 => String::new(),
+                n => format!(" ({n} failed)"),
+            };
+            let note = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {
+                    "progressToken": self.token,
+                    "progress": event.completed,
+                    "total": event.total,
+                    "message": format!("{}{failed}", event.label),
+                }
+            });
+            let _ = self.stdout.tx.try_send(format!("{note}\n").into_bytes());
+        })
+    }
+}
+
 fn extract_progress_token(params: &Value) -> Option<Value> {
     params
         .get("_meta")
@@ -1018,6 +1046,7 @@ fn validate_commit_message(msg: Option<&str>) -> std::result::Result<(), McpErro
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_file_tool(
     client: &Client,
     base: &RunOptions,
@@ -1026,6 +1055,7 @@ async fn run_file_tool(
     files: Vec<PathBuf>,
     exec: FileToolExec<'_>,
     task: FileTask,
+    progress: Option<ProgressEmitter>,
 ) -> std::result::Result<(Value, bool), McpError> {
     validate_commit_message(exec.commit_message.as_deref())?;
     exec.verify.validate().map_err(McpError::InvalidParams)?;
@@ -1082,11 +1112,22 @@ async fn run_file_tool(
         &opts,
         normalized_paths.as_deref(),
         llm_permits.cloned(),
+        progress.map(ProgressEmitter::into_job_callback),
     )
     .await;
     let mut value = serde_json::to_value(&report).map_err(|e| McpError::ToolExecution(e.into()))?;
     exec.diff.apply(&mut value);
     Ok((value, report.ok))
+}
+
+/// Resolve the client for one call, tied to that call's own stop signal.
+fn resolve_for_call(
+    resolver: &dyn ClientResolver,
+    base: &RunOptions,
+) -> std::result::Result<ResolvedClient, McpError> {
+    let mut resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
+    resolved.base.shutdown = base.shutdown.clone();
+    Ok(resolved)
 }
 
 async fn call_tool(
@@ -1131,7 +1172,7 @@ async fn call_tool(
             .map_err(classify_mcp_error)?;
             tasks::validate_lines_target_count(parsed.lines.as_deref(), files.len())
                 .map_err(McpError::InvalidParams)?;
-            let resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
+            let resolved = resolve_for_call(resolver, base)?;
             let exec = FileToolExec {
                 context_files: &parsed.context_files,
                 include_ignored: parsed.include_ignored,
@@ -1162,6 +1203,7 @@ async fn call_tool(
                 files,
                 exec,
                 task,
+                progress,
             )
             .await
         }
@@ -1205,7 +1247,7 @@ async fn call_tool(
             )
             .await
             .map_err(classify_mcp_error)?;
-            let resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
+            let resolved = resolve_for_call(resolver, base)?;
             let exec = FileToolExec {
                 context_files: &parsed.context_files,
                 include_ignored: parsed.include_ignored,
@@ -1232,6 +1274,7 @@ async fn call_tool(
                 files,
                 exec,
                 task,
+                progress,
             )
             .await
         }
@@ -1254,7 +1297,7 @@ async fn call_tool(
                 ),
                 None => None,
             };
-            let resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
+            let resolved = resolve_for_call(resolver, base)?;
             let client = scope_call_client(&resolved.client, &parsed.overrides)?;
             let base = &resolved.base;
             let dry_run = base.dry_run || parsed.dry_run;
@@ -1288,15 +1331,24 @@ async fn call_tool(
                     .map_err(McpError::ToolExecution)?;
                 return Ok((val, true));
             }
-            let _permit = match llm_permits {
-                Some(sem) => Some(sem.acquire().await.expect("semaphore open")),
-                None => None,
+            let answer = async {
+                let _permit = match llm_permits {
+                    Some(sem) => Some(sem.acquire().await.expect("semaphore open")),
+                    None => None,
+                };
+                match progress {
+                    Some(emitter) => generate_with_progress(&client, &req, emitter).await,
+                    None => tasks::generate(&client, &req).await,
+                }
             };
-            let res = match progress {
-                Some(emitter) => generate_with_progress(&client, &req, emitter).await,
-                None => tasks::generate(&client, &req).await,
+            let mut stop = base.shutdown.clone();
+            let res = tokio::select! {
+                biased;
+                sig = ops::wait_for_shutdown(&mut stop) => {
+                    Err(anyhow::anyhow!("interrupted by {}", ops::signal_label(sig)))
+                }
+                res = answer => res,
             };
-            drop(_permit);
             let r = res.map_err(McpError::ToolExecution)?;
             let ok = !r.truncated;
             let mut val =
@@ -1319,7 +1371,7 @@ async fn call_tool(
             }
             validate_commit_message(parsed.commit_message.as_deref())?;
             parsed.verify.validate().map_err(McpError::InvalidParams)?;
-            let resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
+            let resolved = resolve_for_call(resolver, base)?;
             let client = scope_call_client(&resolved.client, &parsed.overrides)?;
             let base = &resolved.base;
             let dry_run = base.dry_run || parsed.dry_run;
@@ -1365,13 +1417,14 @@ async fn call_tool(
             opts.commit_message = parsed.commit_message;
             opts.commit_command = Some("batch".to_string());
             opts.undo_command = (write && !dry_run && record_undo).then(|| "batch".to_string());
-            let report = batch::run_with_report_and_normalized(
+            let report = batch::run_with_report_and_normalized_with_progress(
                 &client,
                 jobs,
                 &opts,
                 normalized_paths.as_deref(),
                 "skipped due to fail_fast",
                 llm_permits.cloned(),
+                progress.map(ProgressEmitter::into_job_callback),
             )
             .await;
             let (mut value, ok) = report
@@ -1382,7 +1435,7 @@ async fn call_tool(
         }
         "mercury_status" => {
             let _parsed: StatusArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
-            let resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
+            let resolved = resolve_for_call(resolver, base)?;
             let value = build_status_report(&resolved.client, &resolved.base);
             Ok((value, true))
         }
@@ -1540,6 +1593,45 @@ async fn write_reply(stdout: &StdoutWriter, reply: &Value) -> Result<()> {
     stdout.write_value(reply).await
 }
 
+/// Stop signals of the tool calls in flight, by request id.
+#[derive(Default)]
+struct RunningCalls {
+    calls: StdMutex<HashMap<String, watch::Sender<Option<u8>>>>,
+}
+
+impl RunningCalls {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, watch::Sender<Option<u8>>>> {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn start(&self, id: &Value) -> ops::ShutdownRx {
+        let (tx, rx) = watch::channel(None);
+        self.lock().insert(id.to_string(), tx);
+        rx
+    }
+
+    fn finish(&self, id: &Value) {
+        self.lock().remove(&id.to_string());
+    }
+
+    /// The client no longer wants this call: stop asking the model, write
+    /// nothing, and roll back if its check is already running.
+    fn cancel(&self, id: &Value) {
+        if let Some(tx) = self.lock().get(&id.to_string()) {
+            let _ = tx.send(Some(CANCELLED));
+        }
+    }
+
+    fn stop_all(&self, code: u8) {
+        for tx in self.lock().values() {
+            let _ = tx.send(Some(code));
+        }
+    }
+}
+
+/// Reported to the run like Ctrl-C would be.
+const CANCELLED: u8 = 130;
+
 pub async fn serve(resolver: Arc<dyn ClientResolver>, base: RunOptions) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let (stdout, writer_handle) = StdoutWriter::spawn();
@@ -1549,6 +1641,15 @@ pub async fn serve(resolver: Arc<dyn ClientResolver>, base: RunOptions) -> Resul
     let sem = Arc::new(Semaphore::new(base.concurrency.max(1)));
     let llm_sem = Arc::new(Semaphore::new(base.concurrency.max(1)));
     let mut tasks = JoinSet::new();
+    let running = Arc::new(RunningCalls::default());
+    // Each call listens to its own signal, so pass a process-wide one on.
+    let relay = tokio::spawn({
+        let (running, mut rx) = (Arc::clone(&running), base.shutdown.clone());
+        async move {
+            let code = ops::wait_for_shutdown(&mut rx).await;
+            running.stop_all(code);
+        }
+    });
 
     loop {
         let next = tokio::select! {
@@ -1567,8 +1668,19 @@ pub async fn serve(resolver: Arc<dyn ClientResolver>, base: RunOptions) -> Resul
         }
         match serde_json::from_str::<Value>(&line) {
             Ok(msg) => {
-                let is_tool_call = msg.get("method").and_then(Value::as_str) == Some("tools/call")
-                    && msg.get("id").is_some();
+                let method = msg.get("method").and_then(Value::as_str);
+                if method == Some("notifications/cancelled") {
+                    running.cancel(&msg["params"]["requestId"]);
+                    continue;
+                }
+                let call_id = msg
+                    .get("id")
+                    .filter(|_| method == Some("tools/call"))
+                    .cloned();
+                // Registered before the next line is read, so a cancellation
+                // right behind the call cannot miss it.
+                let stop = call_id.as_ref().map(|id| running.start(id));
+                let running = Arc::clone(&running);
                 let resolver = Arc::clone(&resolver);
                 let base = Arc::clone(&base);
                 let locks = Arc::clone(&locks);
@@ -1576,29 +1688,42 @@ pub async fn serve(resolver: Arc<dyn ClientResolver>, base: RunOptions) -> Resul
                 let sem = Arc::clone(&sem);
                 let llm_sem = Arc::clone(&llm_sem);
                 tasks.spawn(async move {
-                    let _permit = if is_tool_call {
-                        let mut rx = base.shutdown.clone();
-                        tokio::select! {
-                            biased;
-                            _ = ops::wait_for_shutdown(&mut rx) => return Ok(()),
-                            permit = sem.acquire_owned() => Some(permit.expect("semaphore open")),
-                        }
-                    } else {
-                        None
-                    };
-                    if ops::shutdown_signal(base.shutdown.as_ref()).is_some() {
-                        return Ok(());
+                    let mut call_base = (*base).clone();
+                    if stop.is_some() {
+                        call_base.shutdown = stop;
                     }
-                    if let Some(reply) = handle_with_resolver_and_locks(
-                        resolver.as_ref(),
-                        &base,
-                        &locks,
-                        Some(&llm_sem),
-                        Some(&stdout),
-                        &msg,
-                    )
-                    .await
-                    {
+                    let reply = async {
+                        let _permit = match &call_id {
+                            Some(_) => {
+                                let mut rx = call_base.shutdown.clone();
+                                tokio::select! {
+                                    biased;
+                                    _ = ops::wait_for_shutdown(&mut rx) => return None,
+                                    permit = sem.acquire_owned() => {
+                                        Some(permit.expect("semaphore open"))
+                                    }
+                                }
+                            }
+                            None => None,
+                        };
+                        handle_with_resolver_and_locks(
+                            resolver.as_ref(),
+                            &call_base,
+                            &locks,
+                            Some(&llm_sem),
+                            Some(&stdout),
+                            &msg,
+                        )
+                        .await
+                    }
+                    .await;
+                    if let Some(id) = &call_id {
+                        running.finish(id);
+                    }
+                    // A cancelled call gets no answer; the client has moved on.
+                    let shutting_down = ops::shutdown_signal(base.shutdown.as_ref()).is_some();
+                    let stopped = ops::shutdown_signal(call_base.shutdown.as_ref()).is_some();
+                    if let Some(reply) = reply.filter(|_| shutting_down || !stopped) {
                         write_reply(&stdout, &reply).await?;
                     }
                     Ok::<(), anyhow::Error>(())
@@ -1627,6 +1752,7 @@ pub async fn serve(resolver: Arc<dyn ClientResolver>, base: RunOptions) -> Resul
             }
         }
     }
+    relay.abort();
     if let Some(err) = first_err {
         return Err(err);
     }

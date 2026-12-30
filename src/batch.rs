@@ -842,7 +842,7 @@ pub(crate) async fn run_with_report_and_normalized(
     .await
 }
 
-async fn run_with_report_and_normalized_with_progress<P>(
+pub(crate) async fn run_with_report_and_normalized_with_progress<P>(
     client: &Client,
     jobs: Vec<Job>,
     opts: &RunOptions,
