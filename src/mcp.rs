@@ -18,12 +18,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{
-    mpsc, Mutex, Notify, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock,
-    Semaphore,
+    mpsc, watch, Mutex, Notify, OwnedMutexGuard, OwnedRwLockWriteGuard, RwLock, Semaphore,
 };
 use tokio::task::JoinSet;
 
 use crate::batch;
+use crate::config;
+use crate::mcp_schema::tool_list;
 use crate::ops::{self, ExecOverrides, FileJob, FileTask, RunOptions, VerifyOptions};
 use crate::provider::Client;
 use crate::tasks::{self, GenRequest, SchemaInput};
@@ -264,14 +265,12 @@ impl ClientResolver for ReloadingClientResolver {
 #[cfg(test)]
 type PathNormalizer = Arc<dyn Fn(&std::path::Path) -> PathBuf + Send + Sync>;
 
-/// Coordinates concurrent mutating MCP tool calls within a single `mercury mcp`
-/// server process:
-/// - Calls with `verify` hold an exclusive workspace write lock across read,
-///   model call, write, verify, and rollback.
-/// - Mutating calls without `verify` hold a shared workspace read lock plus
-///   per-path mutexes acquired in sorted canonical path order.
-/// - Read-only calls (`mercury_generate`, dry-run edits/fills/batches) bypass
-///   these locks entirely.
+/// Coordinates concurrent writing tool calls within one `mercury mcp` process.
+///
+/// A call holds a mutex per target file from reading it to writing it, so two
+/// edits of one file queue up. The workspace lock is only taken after the model
+/// has answered (see `commit_gate`), so calls on different files wait for the
+/// model side by side even when each runs its own `verify`.
 #[derive(Default)]
 struct WorkspaceLocks {
     workspace: Arc<RwLock<()>>,
@@ -280,14 +279,9 @@ struct WorkspaceLocks {
     normalizer: Option<PathNormalizer>,
 }
 
-enum LockGuard {
-    Verify(#[allow(dead_code)] OwnedRwLockWriteGuard<()>),
-    Write {
-        // Drop per-path guards before releasing the shared workspace guard.
-        _paths: Vec<OwnedMutexGuard<()>>,
-        _workspace: OwnedRwLockReadGuard<()>,
-    },
-}
+/// Per-path guards held for a whole write call, from reading the files to
+/// writing them, plus the normalized form of each requested path.
+type PathGuards = (Option<Vec<OwnedMutexGuard<()>>>, Option<Vec<PathBuf>>);
 
 impl WorkspaceLocks {
     #[cfg(test)]
@@ -307,31 +301,31 @@ impl WorkspaceLocks {
         ops::normalize_target_paths(paths).await
     }
 
-    async fn acquire_exclusive(&self) -> LockGuard {
-        let guard = Arc::clone(&self.workspace).write_owned().await;
-        LockGuard::Verify(guard)
+    async fn acquire_exclusive(&self) -> OwnedRwLockWriteGuard<()> {
+        Arc::clone(&self.workspace).write_owned().await
     }
 
-    async fn acquire(
-        &self,
-        verify: bool,
-        paths: &[PathBuf],
-    ) -> (Option<LockGuard>, Option<Vec<PathBuf>>) {
-        if verify {
-            return (Some(self.acquire_exclusive().await), None);
+    /// The lock a call takes once the model has answered, just for writing and
+    /// checking. Calls that run a shell check (or commit) get the workspace to
+    /// themselves; plain writes only wait for those.
+    fn commit_gate(&self, exclusive: bool) -> ops::CommitGate {
+        ops::CommitGate {
+            lock: Arc::clone(&self.workspace),
+            exclusive,
         }
+    }
+
+    async fn acquire(&self, paths: &[PathBuf]) -> PathGuards {
         if paths.is_empty() {
             return (None, None);
         }
 
-        // Offload blocking canonicalization before acquiring the workspace read lock so
-        // Tokio workers and waiting verify locks are never stalled by filesystem syscalls.
+        // Canonicalize off the async workers. Sorted order keeps two calls that
+        // want the same files from deadlocking.
         let normalized = self.normalize_paths(paths.to_vec()).await;
         let mut canonical = normalized.clone();
         canonical.sort();
         canonical.dedup();
-
-        let workspace = Arc::clone(&self.workspace).read_owned().await;
 
         let path_mutexes: Vec<Arc<Mutex<()>>> = {
             let mut map = self.paths.lock().unwrap_or_else(|e| e.into_inner());
@@ -355,469 +349,41 @@ impl WorkspaceLocks {
             guards.push(mutex.lock_owned().await);
         }
 
-        (
-            Some(LockGuard::Write {
-                _paths: guards,
-                _workspace: workspace,
-            }),
-            Some(normalized),
-        )
+        (Some(guards), Some(normalized))
     }
 }
 
-fn tool_list() -> Value {
-    let usage_schema = json!({
-        "type": "object",
-        "properties": {
-            "prompt_tokens": {"type": "integer"},
-            "completion_tokens": {"type": "integer"},
-            "cost_usd": {"type": "number"}
-        },
-        "required": ["prompt_tokens", "completion_tokens"]
-    });
-    let meta_schema = json!({
-        "type": "object",
-        "properties": {
-            "provider": {"type": "string"},
-            "model": {"type": "string"},
-            "diffusion": {"type": "boolean"},
-            "latency_ms": {"type": "integer"},
-            "tokens_per_sec": {"type": "number"},
-            "usage": usage_schema,
-            "fell_back_from": {"type": "array", "items": {"type": "string"}},
-            "cached": {"type": "boolean"}
-        },
-        "required": ["provider", "model", "diffusion", "latency_ms", "usage"]
-    });
-    let verify_schema = json!({
-        "type": "object",
-        "properties": {
-            "command": {"type": "string"},
-            "passed": {"type": "boolean"},
-            "exit_code": {"type": ["integer", "null"]},
-            "duration_ms": {"type": "integer"},
-            "output_tail": {"type": "string"},
-            "revert_errors": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "path": {"type": "string"},
-                        "error": {"type": "string"}
-                    },
-                    "required": ["path", "error"]
+/// How much of each change a tool result carries back to the calling agent. A
+/// file that did not exist before always gets line counts once it is written:
+/// repeating it would cost the caller what writing it by hand would have.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum DiffDetail {
+    #[default]
+    Full,
+    Stat,
+}
+
+impl DiffDetail {
+    /// Replace each entry's `diff` with line counts when only `stat` was asked for.
+    fn apply(self, report: &mut Value) {
+        for list in ["files", "results"] {
+            let Some(entries) = report.get_mut(list).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for entry in entries.iter_mut().filter_map(Value::as_object_mut) {
+                let is = |key: &str| entry.get(key) == Some(&Value::Bool(true));
+                if self == Self::Full && !(is("created") && is("written")) {
+                    continue;
+                }
+                if let Some(Value::String(diff)) = entry.remove("diff") {
+                    let (added, removed) = tasks::diff_stats(&diff);
+                    entry.insert("added".into(), added.into());
+                    entry.insert("removed".into(), removed.into());
                 }
             }
-        },
-        "required": ["command", "passed", "exit_code", "duration_ms", "output_tail"]
-    });
-    let message_schema = json!({
-        "type": "object",
-        "properties": {
-            "role": {"type": "string"},
-            "content": {"type": "string"}
-        },
-        "required": ["role", "content"]
-    });
-    let dry_run_preview_schema = json!({
-        "type": "object",
-        "properties": {
-            "provider": {"type": "string"},
-            "model": {"type": "string"},
-            "diffusion": {"type": "boolean"},
-            "prompt_tokens": {"type": "integer"},
-            "max_completion_tokens": {"type": "integer"},
-            "cost_usd": {"type": ["number", "null"]},
-            "lines": {
-                "type": "string",
-                "description": "Resolved 1-based inclusive START:END line range for edits, or comma-separated 1-based line numbers for multi-marker fills."
-            },
-            "line": {
-                "type": "integer",
-                "description": "Resolved 1-based line number for a single-marker fill."
-            },
-            "messages": {"type": "array", "items": message_schema}
-        },
-        "required": [
-            "provider",
-            "model",
-            "diffusion",
-            "prompt_tokens",
-            "max_completion_tokens",
-            "cost_usd",
-            "messages"
-        ]
-    });
-    let file_report_schema = json!({
-        "type": "object",
-        "properties": {
-            "path": {"type": "string"},
-            "ok": {"type": "boolean"},
-            "changed": {"type": "boolean"},
-            "written": {"type": "boolean"},
-            "reverted": {"type": "boolean"},
-            "diff": {"type": "string"},
-            "error": {"type": "string"},
-            "error_code": {"type": "string"},
-            "retryable": {"type": "boolean"},
-            "retry_after_ms": {"type": "integer"},
-            "http_status": {"type": "integer"},
-            "provider": {"type": "string"},
-            "meta": meta_schema,
-            "dry_run": dry_run_preview_schema
-        },
-        "required": ["path", "ok", "changed", "written"]
-    });
-    let commit_schema = json!({
-        "type": "object",
-        "properties": {
-            "hash": {"type": "string"},
-            "message": {"type": "string"}
-        },
-        "required": ["hash", "message"]
-    });
-    let run_report_schema = json!({
-        "type": "object",
-        "properties": {
-            "ok": {"type": "boolean"},
-            "dry_run": {"type": "boolean"},
-            "files": {"type": "array", "items": file_report_schema},
-            "verify": verify_schema,
-            "commit": commit_schema,
-            "error": {"type": "string"},
-            "usage": usage_schema,
-            "wall_ms": {"type": "integer"}
-        },
-        "required": ["ok", "files", "usage", "wall_ms"]
-    });
-    let gen_schema = json!({
-        "type": "object",
-        "properties": {
-            "ok": {"type": "boolean"},
-            "dry_run": {"type": "boolean"},
-            "output": {"type": "string"},
-            "truncated": {"type": "boolean"},
-            "error": {"type": "string"},
-            "error_code": {"type": "string"},
-            "retryable": {"type": "boolean"},
-            "retry_after_ms": {"type": "integer"},
-            "http_status": {"type": "integer"},
-            "meta": meta_schema,
-            "provider": {"type": "string"},
-            "model": {"type": "string"},
-            "diffusion": {"type": "boolean"},
-            "prompt_tokens": {"type": "integer"},
-            "max_completion_tokens": {"type": "integer"},
-            "cost_usd": {"type": ["number", "null"]},
-            "messages": {"type": "array", "items": message_schema}
-        },
-        "required": ["ok"]
-    });
-    let batch_schema = json!({
-        "type": "object",
-        "properties": {
-            "ok": {"type": "boolean"},
-            "dry_run": {"type": "boolean"},
-            "results": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "id": {},
-                        "ok": {"type": "boolean"},
-                        "path": {"type": "string"},
-                        "changed": {"type": "boolean"},
-                        "written": {"type": "boolean"},
-                        "reverted": {"type": "boolean"},
-                        "diff": {"type": "string"},
-                        "output": {"type": "string"},
-                        "truncated": {"type": "boolean"},
-                        "error": {"type": "string"},
-                        "error_code": {"type": "string"},
-                        "retryable": {"type": "boolean"},
-                        "retry_after_ms": {"type": "integer"},
-                        "http_status": {"type": "integer"},
-                        "provider": {"type": "string"},
-                        "meta": meta_schema,
-                        "dry_run": dry_run_preview_schema
-                    },
-                    "required": ["id", "ok"]
-                }
-            },
-            "verify": verify_schema,
-            "commit": commit_schema,
-            "error": {"type": "string"}
-        },
-        "required": ["ok", "results"]
-    });
-    let undo_schema = json!({
-        "type": "object",
-        "properties": {
-            "ok": {"type": "boolean"},
-            "dry_run": {"type": "boolean"},
-            "snapshot_id": {"type": "string"},
-            "command": {"type": "string"},
-            "timestamp": {"type": "string"},
-            "restored": {"type": "array", "items": {"type": "string"}},
-            "removed": {"type": "array", "items": {"type": "string"}}
-        },
-        "required": ["ok", "dry_run", "snapshot_id", "command", "timestamp", "restored"]
-    });
-    // Edits, fills and batches may write files; generation only reads context; undo restores local files.
-    let write_annotations = json!({
-        "readOnlyHint": false,
-        "destructiveHint": true,
-        "idempotentHint": false,
-        "openWorldHint": true
-    });
-    let read_annotations = json!({
-        "readOnlyHint": true,
-        "destructiveHint": false,
-        "idempotentHint": false,
-        "openWorldHint": true
-    });
-    let undo_annotations = json!({
-        "readOnlyHint": false,
-        "destructiveHint": true,
-        "idempotentHint": false,
-        "openWorldHint": false
-    });
-    let batch_jobs_items_schema = {
-        let id = json!({"description": "Optional caller-defined job identifier echoed in the result (defaults to the 0-based job index)."});
-        let context = json!({"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include (alias: context_files)."});
-        let context_files = json!({"type": "array", "items": {"type": "string"}, "description": "Alias for context: read-only reference files, directories, or glob patterns to include."});
-        let include_ignored = json!({"type": "boolean", "default": false, "description": "Include .gitignore-ignored and hidden files when expanding context directories or globs."});
-        let system =
-            json!({"type": "string", "description": "Optional extra system prompt for this job."});
-        let no_instructions = json!({"type": "boolean", "default": false, "description": "Skip project and global config instructions for this job."});
-        let max_tokens = json!({"type": "integer", "description": "Optional per-job maximum completion tokens (overrides batch max_tokens)."});
-        let temperature = json!({"type": "number", "description": "Optional per-job sampling temperature override (overrides batch temperature)."});
-        let profile = json!({"type": "string", "description": "Optional per-job sampler profile name (overrides batch profile)."});
-        json!({
-            "type": "object",
-            "oneOf": [
-                {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                        "op": {"type": "string", "const": "edit"},
-                        "id": id,
-                        "file": {"type": "string", "description": "File path to edit (relative to the server's working directory)."},
-                        "instruction": {"type": "string", "description": "Precise description of the change."},
-                        "lines": {"type": "string", "description": "Optional 1-based inclusive START:END range (conflicts with regex and symbol)."},
-                        "regex": {"type": "string", "description": "Optional regular expression matching the unique region to rewrite (conflicts with lines and symbol)."},
-                        "symbol": {"type": "string", "description": "Optional symbol name whose declaration block to rewrite (conflicts with lines and regex)."},
-                        "context": context,
-                        "context_files": context_files,
-                        "include_ignored": include_ignored,
-                        "system": system,
-                        "no_instructions": no_instructions,
-                        "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards for this job."},
-                        "max_tokens": max_tokens,
-                        "temperature": temperature,
-                        "profile": profile
-                    },
-                    "required": ["op", "file", "instruction"]
-                },
-                {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                        "op": {"type": "string", "const": "fill"},
-                        "id": id,
-                        "file": {"type": "string", "description": "File path to fill (relative to the server's working directory)."},
-                        "marker": {"type": "string", "default": "MERCURY:FILL", "description": "Marker text to locate and replace."},
-                        "hint": {"type": "string", "description": "Optional hint for what belongs in each hole."},
-                        "context": context,
-                        "context_files": context_files,
-                        "include_ignored": include_ignored,
-                        "system": system,
-                        "no_instructions": no_instructions,
-                        "max_tokens": max_tokens,
-                        "temperature": temperature,
-                        "profile": profile
-                    },
-                    "required": ["op", "file"]
-                },
-                {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                        "op": {"type": "string", "const": "gen"},
-                        "id": id,
-                        "prompt": {"type": "string", "description": "Generation prompt."},
-                        "system": system,
-                        "no_instructions": no_instructions,
-                        "code": {"type": "boolean", "default": false, "description": "Return only the code from the first fenced block (conflicts with schema; alias: code_only)."},
-                        "code_only": {"type": "boolean", "default": false, "description": "Alias for code: return only the code from the first fenced block (conflicts with schema)."},
-                        "schema": {"type": ["object", "string"], "description": "Optional JSON Schema object or path to a JSON Schema file for structured JSON output (conflicts with code / code_only)."},
-                        "context": context,
-                        "context_files": context_files,
-                        "include_ignored": include_ignored,
-                        "max_tokens": max_tokens,
-                        "temperature": temperature,
-                        "profile": profile
-                    },
-                    "required": ["op", "prompt"]
-                }
-            ]
-        })
-    };
-    json!([
-        {
-            "name": "mercury_edit",
-            "description": "Delegate a mechanical code edit to a fast, cheap diffusion LLM worker. \
-    Applies one instruction to each listed file in parallel. Returns unified diffs. Best for \
-    well-specified, local changes (renames, signature changes, adding fields, boilerplate, \
-    converting styles, adding docs/tests) where you already know what to do and want it done fast \
-    and cheaply. Set write=true to apply; add verify (a shell command such as `cargo check`) to \
-    roll back all files automatically if it fails (implies write=true).",
-            "annotations": write_annotations,
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "files": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "File paths, directories, or glob patterns to edit (relative to the server's working directory)."},
-                    "instruction": {"type": "string", "minLength": 1, "description": "Precise description of the change."},
-                    "lines": {"type": "string", "description": "Optional 1-based inclusive START:END range; only that region is rewritten (cheaper and safer for big files)."},
-                    "regex": {"type": "string", "description": "Optional regular expression; rewrites the lines enclosing the unique match (conflicts with lines and symbol)."},
-                    "symbol": {"type": "string", "description": "Optional symbol name (function, struct, class, etc.); rewrites its declaration block (conflicts with lines and regex)."},
-                    "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include (alias: context)."},
-                    "context": {"type": "array", "items": {"type": "string"}, "description": "Alias for context_files: read-only reference files, directories, or glob patterns to include."},
-                    "include_ignored": {"type": "boolean", "default": false, "description": "Include .gitignore-ignored and hidden files when expanding target or context_files directories or globs."},
-                    "max_tokens": {"type": "integer", "description": "Maximum completion tokens per file for the edit."},
-                    "temperature": {"type": "number", "description": "Optional sampling temperature override."},
-                    "write": {"type": "boolean", "default": false},
-                    "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."},
-                    "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
-                    "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
-                    "system": {"type": "string", "description": "Optional extra instructions appended to the edit system prompt."},
-                    "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."},
-                    "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions."},
-                    "require_clean_git": {"type": "boolean", "default": false, "description": "Refuse to write if any target file has uncommitted or untracked git changes (CLI: --require-clean-git)."},
-                    "auto_commit": {"type": "boolean", "description": "Stage and commit only the written files after verified writes (defaults to `.mercury.toml` `auto_commit`, false; CLI: --auto-commit / --no-auto-commit)."},
-                    "commit_message": {"type": "string", "minLength": 1, "description": "Custom git commit message when auto-committing (implies auto_commit=true unless auto_commit=false; CLI: --commit-message)."},
-                    "no_undo": {"type": "boolean", "default": false, "description": "Skip saving a pre-write undo snapshot for this call (CLI: --no-undo)."},
-                    "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved targets, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running verify."}
-                },
-                "required": ["files", "instruction"]
-            },
-            "outputSchema": run_report_schema
-        },
-        {
-            "name": "mercury_fill",
-            "description": "Infill one or more marked holes across one or more files. Put lines containing MERCURY:FILL (optionally \
-    followed by a hint, e.g. `// MERCURY:FILL validate the input and return errors`) where code \
-    should go; the worker writes the code for each line concurrently using the surrounding file as context. \
-    Pass either `file` (single path) or `files` (array of paths), not both. \
-    Set write=true to apply; add verify (a shell command such as `cargo check`) to roll back \
-    all files automatically if it fails (implies write=true).",
-            "annotations": write_annotations,
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "file": {"type": "string", "minLength": 1, "description": "Single file path, directory, or glob pattern to fill (relative to the server's working directory; pass either `file` or `files`, not both)."},
-                    "files": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "File paths, directories, or glob patterns to fill in parallel (relative to the server's working directory; pass either `file` or `files`, not both)."},
-                    "hint": {"type": "string"},
-                    "marker": {"type": "string", "default": "MERCURY:FILL"},
-                    "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include (alias: context)."},
-                    "context": {"type": "array", "items": {"type": "string"}, "description": "Alias for context_files: read-only reference files, directories, or glob patterns to include."},
-                    "include_ignored": {"type": "boolean", "default": false, "description": "Include .gitignore-ignored and hidden files when expanding target or context_files directories or globs."},
-                    "max_tokens": {"type": "integer", "description": "Maximum completion tokens per hole for the fill."},
-                    "temperature": {"type": "number", "description": "Optional sampling temperature override."},
-                    "write": {"type": "boolean", "default": false},
-                    "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."},
-                    "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
-                    "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
-                    "system": {"type": "string", "description": "Optional extra instructions appended to the fill system prompt."},
-                    "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."},
-                    "require_clean_git": {"type": "boolean", "default": false, "description": "Refuse to write if any target file has uncommitted or untracked git changes (CLI: --require-clean-git)."},
-                    "auto_commit": {"type": "boolean", "description": "Stage and commit only the written files after verified writes (defaults to `.mercury.toml` `auto_commit`, false; CLI: --auto-commit / --no-auto-commit)."},
-                    "commit_message": {"type": "string", "minLength": 1, "description": "Custom git commit message when auto-committing (implies auto_commit=true unless auto_commit=false; CLI: --commit-message)."},
-                    "no_undo": {"type": "boolean", "default": false, "description": "Skip saving a pre-write undo snapshot for this call (CLI: --no-undo)."},
-                    "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved marker lines, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running verify."}
-                },
-                "required": []
-            },
-            "outputSchema": run_report_schema
-        },
-        {
-            "name": "mercury_generate",
-            "description": "Generate text or code with a fast, cheap diffusion LLM worker \
-    (boilerplate, fixtures, test data, docstrings, first drafts). Not for hard reasoning.",
-            "annotations": read_annotations,
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "prompt": {"type": "string", "minLength": 1},
-                    "system": {"type": "string"},
-                    "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."},
-                    "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include (alias: context)."},
-                    "context": {"type": "array", "items": {"type": "string"}, "description": "Alias for context_files: read-only reference files, directories, or glob patterns to include."},
-                    "include_ignored": {"type": "boolean", "default": false, "description": "Include .gitignore-ignored and hidden files when expanding context_files directories or globs."},
-                    "code_only": {"type": "boolean", "default": false, "description": "Return only the code from the first fenced block (conflicts with schema; alias: code)."},
-                    "code": {"type": "boolean", "default": false, "description": "Alias for code_only: return only the code from the first fenced block (conflicts with schema)."},
-                    "schema": {"type": ["object", "string"], "description": "Optional JSON Schema object or path to a JSON Schema file for structured JSON output (conflicts with code_only / code)."},
-                    "max_tokens": {"type": "integer", "description": "Maximum completion tokens."},
-                    "temperature": {"type": "number", "description": "Optional sampling temperature override."},
-                    "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
-                    "dry_run": {"type": "boolean", "default": false, "description": "Preview assembled prompt and estimated worst-case USD cost without calling a model."}
-                },
-                "required": ["prompt"]
-            },
-            "outputSchema": gen_schema
-        },
-        {
-            "name": "mercury_batch",
-            "description": "Run many independent edit/fill/gen jobs concurrently. Each job is an \
-    object like {\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"...\"}, \
-    {\"op\":\"fill\",\"file\":\"b.rs\"} or {\"op\":\"gen\",\"prompt\":\"...\"}.",
-            "annotations": write_annotations,
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "jobs": {"type": "array", "minItems": 1, "items": batch_jobs_items_schema},
-                    "max_tokens": {"type": "integer", "description": "Optional default maximum completion tokens for jobs in this batch (overridden by a per-job max_tokens)."},
-                    "temperature": {"type": "number", "description": "Optional default sampling temperature for jobs in this batch (overridden by a per-job temperature)."},
-                    "write": {"type": "boolean", "default": false},
-                    "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every written file. Implies write=true."},
-                    "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
-                    "profile": {"type": "string", "description": "Optional default sampler profile name for jobs in this batch (overridden by a per-job profile)."},
-                    "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for all jobs in this batch (CLI: --no-instructions)."},
-                    "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards for all edit jobs in this batch (CLI: --no-edit-guards)."},
-                    "fail_fast": {"type": "boolean", "default": false, "description": "Stop launching new queued jobs after the first failure or truncation (in-flight jobs finish; CLI: --fail-fast)."},
-                    "require_clean_git": {"type": "boolean", "default": false, "description": "Refuse to write if any target file in this batch has uncommitted or untracked git changes (CLI: --require-clean-git)."},
-                    "auto_commit": {"type": "boolean", "description": "Stage and commit only the written files in this batch after verified writes (defaults to `.mercury.toml` `auto_commit`, false; CLI: --auto-commit / --no-auto-commit)."},
-                    "commit_message": {"type": "string", "minLength": 1, "description": "Custom git commit message when auto-committing this batch (implies auto_commit=true unless auto_commit=false; CLI: --commit-message)."},
-                    "no_undo": {"type": "boolean", "default": false, "description": "Skip saving a pre-write undo snapshot for this batch (CLI: --no-undo)."},
-                    "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved targets, assembled prompts, and estimated worst-case USD cost for all jobs without calling a model, writing files, or running verify."}
-                },
-                "required": ["jobs"]
-            },
-            "outputSchema": batch_schema
-        },
-        {
-            "name": "mercury_undo",
-            "description": "Restore files modified or remove files created by the most recent unconsumed mercury write run \
-    (edit, fill, batch, or gen --output) in this workspace from the local undo snapshot. Fails safely if any \
-    file changed on disk since mercury wrote it unless force=true. Set dry_run=true to preview \
-    restored/removed paths and validate drift without modifying disk or consuming the snapshot.",
-            "annotations": undo_annotations,
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "force": {"type": "boolean", "default": false, "description": "Overwrite files even if they changed on disk after mercury wrote them (CLI: --force)."},
-                    "dry_run": {"type": "boolean", "default": false, "description": "Validate drift and preview restored paths without modifying files or consuming the snapshot (CLI: --dry-run)."}
-                },
-                "required": []
-            },
-            "outputSchema": undo_schema
         }
-    ])
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -844,6 +410,8 @@ struct EditArgs {
     #[serde(default)]
     skip_safety_guards: bool,
     #[serde(default)]
+    patch: bool,
+    #[serde(default)]
     require_clean_git: bool,
     #[serde(default)]
     auto_commit: Option<bool>,
@@ -853,6 +421,8 @@ struct EditArgs {
     no_undo: bool,
     #[serde(default)]
     dry_run: bool,
+    #[serde(default)]
+    diff: DiffDetail,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -886,6 +456,8 @@ struct FillArgs {
     no_undo: bool,
     #[serde(default)]
     dry_run: bool,
+    #[serde(default)]
+    diff: DiffDetail,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -932,6 +504,8 @@ struct BatchArgs {
     no_undo: bool,
     #[serde(default)]
     dry_run: bool,
+    #[serde(default)]
+    diff: DiffDetail,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -941,6 +515,9 @@ struct UndoArgs {
     #[serde(default)]
     dry_run: bool,
 }
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct StatusArgs {}
 
 trait ToolArgs: DeserializeOwned {
     const OWN_KEYS: &'static [&'static str];
@@ -968,11 +545,13 @@ impl ToolArgs for EditArgs {
         "system",
         "no_instructions",
         "skip_safety_guards",
+        "patch",
         "require_clean_git",
         "auto_commit",
         "commit_message",
         "no_undo",
         "dry_run",
+        "diff",
     ];
     const ALIAS_PAIRS: &'static [(&'static str, &'static str)] = &[("context_files", "context")];
     const HAS_VERIFY: bool = true;
@@ -987,6 +566,7 @@ impl ToolArgs for FillArgs {
         "context_files",
         "context",
         "dry_run",
+        "diff",
         "include_ignored",
         "system",
         "no_instructions",
@@ -1028,8 +608,15 @@ impl ToolArgs for BatchArgs {
         "commit_message",
         "no_undo",
         "dry_run",
+        "diff",
     ];
     const HAS_VERIFY: bool = true;
+}
+
+impl ToolArgs for StatusArgs {
+    const OWN_KEYS: &'static [&'static str] = &[];
+    const HAS_VERIFY: bool = false;
+    const HAS_OVERRIDES: bool = false;
 }
 
 impl ToolArgs for UndoArgs {
@@ -1251,6 +838,32 @@ async fn run_progress_forwarder(
     }
 }
 
+type OnProgress = Box<dyn FnMut(ops::ProgressEvent) + Send>;
+
+impl ProgressEmitter {
+    /// One note per finished file or job. A client that does not read its
+    /// pipe loses notes rather than holding up the work.
+    fn into_job_callback(self) -> OnProgress {
+        Box::new(move |event| {
+            let failed = match event.failed {
+                0 => String::new(),
+                n => format!(" ({n} failed)"),
+            };
+            let note = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {
+                    "progressToken": self.token,
+                    "progress": event.completed,
+                    "total": event.total,
+                    "message": format!("{}{failed}", event.label),
+                }
+            });
+            let _ = self.stdout.tx.try_send(format!("{note}\n").into_bytes());
+        })
+    }
+}
+
 fn extract_progress_token(params: &Value) -> Option<Value> {
     params
         .get("_meta")
@@ -1291,6 +904,127 @@ async fn generate_with_progress(
     Ok(r)
 }
 
+fn scope_call_client(
+    client: &Client,
+    overrides: &ExecOverrides,
+) -> std::result::Result<Client, McpError> {
+    client.with_overrides(overrides).map_err(classify_mcp_error)
+}
+
+fn build_status_report(client: &Client, base: &RunOptions) -> Value {
+    let active_chain: Vec<Value> = client
+        .candidates()
+        .iter()
+        .map(|(name, p)| {
+            json!({
+                "provider": name,
+                "model": p.model,
+                "diffusion": p.diffusion,
+            })
+        })
+        .collect();
+    let instructions_active = base
+        .instructions
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+
+    let (default, fallback, providers, ready_providers) = if let Some(cfg) = client.config() {
+        let report = cfg.inspect(None, None);
+        let ready: Vec<String> = report
+            .providers
+            .values()
+            .filter(|p| p.ready)
+            .map(|p| p.name.clone())
+            .collect();
+        let rows: Vec<Value> = report
+            .providers
+            .into_values()
+            .map(|p| {
+                let profile_names: Vec<String> = p.profiles.keys().cloned().collect();
+                json!({
+                    "name": p.name,
+                    "base_url": p.base_url,
+                    "model": p.model,
+                    "diffusion": p.diffusion,
+                    "api_key_env": p.api_key_env,
+                    "api_key_set": p.api_key_set,
+                    "ready": p.ready,
+                    "price_in_per_mtok": p.price_in_per_mtok,
+                    "price_out_per_mtok": p.price_out_per_mtok,
+                    "request_usage_cost": p.request_usage_cost,
+                    "timeout_secs": p.timeout_secs,
+                    "profiles": profile_names,
+                    "extra": p.extra,
+                    "profile_params": p.profiles,
+                })
+            })
+            .collect();
+        (report.default, report.fallback, rows, ready)
+    } else {
+        let fallback: Vec<String> = client
+            .candidates()
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        let default = fallback
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "auto".to_string());
+        let ready: Vec<String> = client
+            .candidates()
+            .iter()
+            .filter(|(_, p)| p.is_ready())
+            .map(|(name, _)| name.clone())
+            .collect();
+        let rows: Vec<Value> = client
+            .candidates()
+            .iter()
+            .map(|(name, p)| {
+                let profile_names: Vec<String> = p.profiles.keys().cloned().collect();
+                let profile_params: std::collections::BTreeMap<
+                    String,
+                    std::collections::BTreeMap<String, Value>,
+                > = p
+                    .profiles
+                    .iter()
+                    .map(|(k, v)| (k.clone(), config::redact_toml_map(v)))
+                    .collect();
+                json!({
+                    "name": name,
+                    "base_url": config::redact_url(&p.base_url),
+                    "model": p.model,
+                    "diffusion": p.diffusion,
+                    "api_key_env": p.api_key_env,
+                    "api_key_set": p.api_key().is_some(),
+                    "ready": p.is_ready(),
+                    "price_in_per_mtok": p.price_in_per_mtok,
+                    "price_out_per_mtok": p.price_out_per_mtok,
+                    "request_usage_cost": p.request_usage_cost,
+                    "timeout_secs": p.timeout_secs,
+                    "profiles": profile_names,
+                    "extra": config::redact_toml_map(&p.extra),
+                    "profile_params": profile_params,
+                })
+            })
+            .collect();
+        (default, fallback, rows, ready)
+    };
+
+    json!({
+        "ok": true,
+        "default": default,
+        "fallback": fallback,
+        "active_chain": active_chain,
+        "active_profile": client.profile(),
+        "max_cost_usd": client.ledger.ceiling_usd(),
+        "concurrency": base.concurrency,
+        "dry_run": base.dry_run,
+        "instructions_active": instructions_active,
+        "ready_providers": ready_providers,
+        "providers": providers,
+    })
+}
+
 struct FileToolExec<'a> {
     context_files: &'a [PathBuf],
     include_ignored: bool,
@@ -1301,6 +1035,7 @@ struct FileToolExec<'a> {
     commit_message: Option<String>,
     no_undo: bool,
     dry_run: bool,
+    diff: DiffDetail,
 }
 
 fn validate_commit_message(msg: Option<&str>) -> std::result::Result<(), McpError> {
@@ -1314,6 +1049,7 @@ fn validate_commit_message(msg: Option<&str>) -> std::result::Result<(), McpErro
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_file_tool(
     client: &Client,
     base: &RunOptions,
@@ -1322,11 +1058,11 @@ async fn run_file_tool(
     files: Vec<PathBuf>,
     exec: FileToolExec<'_>,
     task: FileTask,
+    progress: Option<ProgressEmitter>,
 ) -> std::result::Result<(Value, bool), McpError> {
     validate_commit_message(exec.commit_message.as_deref())?;
-    let client = client
-        .with_optional_profile(exec.overrides.profile.as_deref())
-        .map_err(classify_mcp_error)?;
+    exec.verify.validate().map_err(McpError::InvalidParams)?;
+    let client = scope_call_client(client, exec.overrides)?;
     let dry_run = base.dry_run || exec.dry_run;
     let write = exec.verify.effective_write();
     let require_clean_git = exec.require_clean_git || base.require_clean_git;
@@ -1344,9 +1080,7 @@ async fn run_file_tool(
     .await
     .map_err(classify_mcp_error)?;
     let (_guard, normalized_paths) = if write && !dry_run {
-        locks
-            .acquire(exec.verify.verify.is_some() || auto_commit, &files)
-            .await
+        locks.acquire(&files).await
     } else {
         (None, None)
     };
@@ -1358,6 +1092,7 @@ async fn run_file_tool(
     let (command_kind, commit_detail) = match &task {
         FileTask::Edit { instruction, .. } => ("edit", Some(instruction.clone())),
         FileTask::Fill { hint, .. } => ("fill", hint.clone()),
+        FileTask::Gen { prompt, .. } => ("gen", Some(prompt.clone())),
     };
     let jobs: Vec<FileJob> = files
         .into_iter()
@@ -1369,6 +1104,7 @@ async fn run_file_tool(
     let mut opts = base.with_overrides(exec.overrides, Some(exec.verify));
     opts.dry_run = dry_run;
     opts.context = context;
+    opts.commit_gate = Some(locks.commit_gate(exec.verify.verify.is_some() || auto_commit));
     opts.auto_commit = write && !dry_run && auto_commit;
     opts.commit_message = exec.commit_message;
     opts.commit_command = Some(command_kind.to_string());
@@ -1380,10 +1116,22 @@ async fn run_file_tool(
         &opts,
         normalized_paths.as_deref(),
         llm_permits.cloned(),
+        progress.map(ProgressEmitter::into_job_callback),
     )
     .await;
-    let value = serde_json::to_value(&report).map_err(|e| McpError::ToolExecution(e.into()))?;
+    let mut value = serde_json::to_value(&report).map_err(|e| McpError::ToolExecution(e.into()))?;
+    exec.diff.apply(&mut value);
     Ok((value, report.ok))
+}
+
+/// Resolve the client for one call, tied to that call's own stop signal.
+fn resolve_for_call(
+    resolver: &dyn ClientResolver,
+    base: &RunOptions,
+) -> std::result::Result<ResolvedClient, McpError> {
+    let mut resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
+    resolved.base.shutdown = base.shutdown.clone();
+    Ok(resolved)
 }
 
 async fn call_tool(
@@ -1412,6 +1160,7 @@ async fn call_tool(
                 parsed.lines.as_deref(),
                 parsed.regex.as_deref(),
                 parsed.symbol.as_deref(),
+                parsed.patch,
             )
             .map_err(McpError::InvalidParams)?;
             tasks::validate_lines_target_count(parsed.lines.as_deref(), parsed.files.len())
@@ -1427,7 +1176,7 @@ async fn call_tool(
             .map_err(classify_mcp_error)?;
             tasks::validate_lines_target_count(parsed.lines.as_deref(), files.len())
                 .map_err(McpError::InvalidParams)?;
-            let resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
+            let resolved = resolve_for_call(resolver, base)?;
             let exec = FileToolExec {
                 context_files: &parsed.context_files,
                 include_ignored: parsed.include_ignored,
@@ -1438,6 +1187,7 @@ async fn call_tool(
                 commit_message: parsed.commit_message,
                 no_undo: parsed.no_undo,
                 dry_run: parsed.dry_run,
+                diff: parsed.diff,
             };
             let task = FileTask::Edit {
                 instruction: parsed.instruction,
@@ -1447,6 +1197,7 @@ async fn call_tool(
                 system: parsed.system,
                 no_instructions: parsed.no_instructions,
                 skip_safety_guards: parsed.skip_safety_guards,
+                patch: parsed.patch,
             };
             run_file_tool(
                 &resolved.client,
@@ -1456,6 +1207,7 @@ async fn call_tool(
                 files,
                 exec,
                 task,
+                progress,
             )
             .await
         }
@@ -1499,7 +1251,7 @@ async fn call_tool(
             )
             .await
             .map_err(classify_mcp_error)?;
-            let resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
+            let resolved = resolve_for_call(resolver, base)?;
             let exec = FileToolExec {
                 context_files: &parsed.context_files,
                 include_ignored: parsed.include_ignored,
@@ -1510,6 +1262,7 @@ async fn call_tool(
                 commit_message: parsed.commit_message,
                 no_undo: parsed.no_undo,
                 dry_run: parsed.dry_run,
+                diff: parsed.diff,
             };
             let task = FileTask::Fill {
                 marker: parsed.marker,
@@ -1525,6 +1278,7 @@ async fn call_tool(
                 files,
                 exec,
                 task,
+                progress,
             )
             .await
         }
@@ -1547,11 +1301,8 @@ async fn call_tool(
                 ),
                 None => None,
             };
-            let resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
-            let client = resolved
-                .client
-                .with_optional_profile(parsed.overrides.profile.as_deref())
-                .map_err(classify_mcp_error)?;
+            let resolved = resolve_for_call(resolver, base)?;
+            let client = scope_call_client(&resolved.client, &parsed.overrides)?;
             let base = &resolved.base;
             let dry_run = base.dry_run || parsed.dry_run;
             let opts = base.with_overrides(&parsed.overrides, None);
@@ -1584,15 +1335,24 @@ async fn call_tool(
                     .map_err(McpError::ToolExecution)?;
                 return Ok((val, true));
             }
-            let _permit = match llm_permits {
-                Some(sem) => Some(sem.acquire().await.expect("semaphore open")),
-                None => None,
+            let answer = async {
+                let _permit = match llm_permits {
+                    Some(sem) => Some(sem.acquire().await.expect("semaphore open")),
+                    None => None,
+                };
+                match progress {
+                    Some(emitter) => generate_with_progress(&client, &req, emitter).await,
+                    None => tasks::generate(&client, &req).await,
+                }
             };
-            let res = match progress {
-                Some(emitter) => generate_with_progress(&client, &req, emitter).await,
-                None => tasks::generate(&client, &req).await,
+            let mut stop = base.shutdown.clone();
+            let res = tokio::select! {
+                biased;
+                sig = ops::wait_for_shutdown(&mut stop) => {
+                    Err(anyhow::anyhow!("interrupted by {}", ops::signal_label(sig)))
+                }
+                res = answer => res,
             };
-            drop(_permit);
             let r = res.map_err(McpError::ToolExecution)?;
             let ok = !r.truncated;
             let mut val =
@@ -1614,11 +1374,9 @@ async fn call_tool(
                 )));
             }
             validate_commit_message(parsed.commit_message.as_deref())?;
-            let resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
-            let client = resolved
-                .client
-                .with_optional_profile(parsed.overrides.profile.as_deref())
-                .map_err(classify_mcp_error)?;
+            parsed.verify.validate().map_err(McpError::InvalidParams)?;
+            let resolved = resolve_for_call(resolver, base)?;
+            let client = scope_call_client(&resolved.client, &parsed.overrides)?;
             let base = &resolved.base;
             let dry_run = base.dry_run || parsed.dry_run;
             let write = parsed.verify.effective_write();
@@ -1641,9 +1399,7 @@ async fn call_tool(
                 Vec::new()
             };
             let (_guard, normalized_paths) = if write && !dry_run {
-                locks
-                    .acquire(parsed.verify.verify.is_some() || auto_commit, &target_paths)
-                    .await
+                locks.acquire(&target_paths).await
             } else {
                 (None, None)
             };
@@ -1654,6 +1410,8 @@ async fn call_tool(
             }
             let mut opts = base.with_overrides(&parsed.overrides, Some(&parsed.verify));
             opts.dry_run = dry_run;
+            opts.commit_gate =
+                Some(locks.commit_gate(parsed.verify.verify.is_some() || auto_commit));
             if parsed.no_instructions {
                 opts.instructions = None;
             }
@@ -1663,18 +1421,27 @@ async fn call_tool(
             opts.commit_message = parsed.commit_message;
             opts.commit_command = Some("batch".to_string());
             opts.undo_command = (write && !dry_run && record_undo).then(|| "batch".to_string());
-            let report = batch::run_with_report_and_normalized(
+            let report = batch::run_with_report_and_normalized_with_progress(
                 &client,
                 jobs,
                 &opts,
                 normalized_paths.as_deref(),
                 "skipped due to fail_fast",
                 llm_permits.cloned(),
+                progress.map(ProgressEmitter::into_job_callback),
             )
             .await;
-            report
+            let (mut value, ok) = report
                 .to_json_envelope(dry_run)
-                .map_err(McpError::ToolExecution)
+                .map_err(McpError::ToolExecution)?;
+            parsed.diff.apply(&mut value);
+            Ok((value, ok))
+        }
+        "mercury_status" => {
+            let _parsed: StatusArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
+            let resolved = resolve_for_call(resolver, base)?;
+            let value = build_status_report(&resolved.client, &resolved.base);
+            Ok((value, true))
         }
         "mercury_undo" => {
             let parsed: UndoArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
@@ -1802,7 +1569,7 @@ async fn handle_with_resolver_and_locks(
                 Ok((value, ok)) => response(
                     id,
                     json!({
-                        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default() }],
+                        "content": [{ "type": "text", "text": value.to_string() }],
                         "structuredContent": value,
                         "isError": !ok
                     }),
@@ -1830,6 +1597,45 @@ async fn write_reply(stdout: &StdoutWriter, reply: &Value) -> Result<()> {
     stdout.write_value(reply).await
 }
 
+/// Stop signals of the tool calls in flight, by request id.
+#[derive(Default)]
+struct RunningCalls {
+    calls: StdMutex<HashMap<String, watch::Sender<Option<u8>>>>,
+}
+
+impl RunningCalls {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, watch::Sender<Option<u8>>>> {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn start(&self, id: &Value) -> ops::ShutdownRx {
+        let (tx, rx) = watch::channel(None);
+        self.lock().insert(id.to_string(), tx);
+        rx
+    }
+
+    fn finish(&self, id: &Value) {
+        self.lock().remove(&id.to_string());
+    }
+
+    /// The client no longer wants this call: stop asking the model, write
+    /// nothing, and roll back if its check is already running.
+    fn cancel(&self, id: &Value) {
+        if let Some(tx) = self.lock().get(&id.to_string()) {
+            let _ = tx.send(Some(CANCELLED));
+        }
+    }
+
+    fn stop_all(&self, code: u8) {
+        for tx in self.lock().values() {
+            let _ = tx.send(Some(code));
+        }
+    }
+}
+
+/// Reported to the run like Ctrl-C would be.
+const CANCELLED: u8 = 130;
+
 pub async fn serve(resolver: Arc<dyn ClientResolver>, base: RunOptions) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let (stdout, writer_handle) = StdoutWriter::spawn();
@@ -1839,6 +1645,15 @@ pub async fn serve(resolver: Arc<dyn ClientResolver>, base: RunOptions) -> Resul
     let sem = Arc::new(Semaphore::new(base.concurrency.max(1)));
     let llm_sem = Arc::new(Semaphore::new(base.concurrency.max(1)));
     let mut tasks = JoinSet::new();
+    let running = Arc::new(RunningCalls::default());
+    // Each call listens to its own signal, so pass a process-wide one on.
+    let relay = tokio::spawn({
+        let (running, mut rx) = (Arc::clone(&running), base.shutdown.clone());
+        async move {
+            let code = ops::wait_for_shutdown(&mut rx).await;
+            running.stop_all(code);
+        }
+    });
 
     loop {
         let next = tokio::select! {
@@ -1857,8 +1672,19 @@ pub async fn serve(resolver: Arc<dyn ClientResolver>, base: RunOptions) -> Resul
         }
         match serde_json::from_str::<Value>(&line) {
             Ok(msg) => {
-                let is_tool_call = msg.get("method").and_then(Value::as_str) == Some("tools/call")
-                    && msg.get("id").is_some();
+                let method = msg.get("method").and_then(Value::as_str);
+                if method == Some("notifications/cancelled") {
+                    running.cancel(&msg["params"]["requestId"]);
+                    continue;
+                }
+                let call_id = msg
+                    .get("id")
+                    .filter(|_| method == Some("tools/call"))
+                    .cloned();
+                // Registered before the next line is read, so a cancellation
+                // right behind the call cannot miss it.
+                let stop = call_id.as_ref().map(|id| running.start(id));
+                let running = Arc::clone(&running);
                 let resolver = Arc::clone(&resolver);
                 let base = Arc::clone(&base);
                 let locks = Arc::clone(&locks);
@@ -1866,29 +1692,42 @@ pub async fn serve(resolver: Arc<dyn ClientResolver>, base: RunOptions) -> Resul
                 let sem = Arc::clone(&sem);
                 let llm_sem = Arc::clone(&llm_sem);
                 tasks.spawn(async move {
-                    let _permit = if is_tool_call {
-                        let mut rx = base.shutdown.clone();
-                        tokio::select! {
-                            biased;
-                            _ = ops::wait_for_shutdown(&mut rx) => return Ok(()),
-                            permit = sem.acquire_owned() => Some(permit.expect("semaphore open")),
-                        }
-                    } else {
-                        None
-                    };
-                    if ops::shutdown_signal(base.shutdown.as_ref()).is_some() {
-                        return Ok(());
+                    let mut call_base = (*base).clone();
+                    if stop.is_some() {
+                        call_base.shutdown = stop;
                     }
-                    if let Some(reply) = handle_with_resolver_and_locks(
-                        resolver.as_ref(),
-                        &base,
-                        &locks,
-                        Some(&llm_sem),
-                        Some(&stdout),
-                        &msg,
-                    )
-                    .await
-                    {
+                    let reply = async {
+                        let _permit = match &call_id {
+                            Some(_) => {
+                                let mut rx = call_base.shutdown.clone();
+                                tokio::select! {
+                                    biased;
+                                    _ = ops::wait_for_shutdown(&mut rx) => return None,
+                                    permit = sem.acquire_owned() => {
+                                        Some(permit.expect("semaphore open"))
+                                    }
+                                }
+                            }
+                            None => None,
+                        };
+                        handle_with_resolver_and_locks(
+                            resolver.as_ref(),
+                            &call_base,
+                            &locks,
+                            Some(&llm_sem),
+                            Some(&stdout),
+                            &msg,
+                        )
+                        .await
+                    }
+                    .await;
+                    if let Some(id) = &call_id {
+                        running.finish(id);
+                    }
+                    // A cancelled call gets no answer; the client has moved on.
+                    let shutting_down = ops::shutdown_signal(base.shutdown.as_ref()).is_some();
+                    let stopped = ops::shutdown_signal(call_base.shutdown.as_ref()).is_some();
+                    if let Some(reply) = reply.filter(|_| shutting_down || !stopped) {
                         write_reply(&stdout, &reply).await?;
                     }
                     Ok::<(), anyhow::Error>(())
@@ -1917,6 +1756,7 @@ pub async fn serve(resolver: Arc<dyn ClientResolver>, base: RunOptions) -> Resul
             }
         }
     }
+    relay.abort();
     if let Some(err) = first_err {
         return Err(err);
     }
@@ -2350,16 +2190,16 @@ mod tests {
 
         let locks = WorkspaceLocks::default();
         {
-            let _g = locks.acquire(false, std::slice::from_ref(&a)).await;
+            let _g = locks.acquire(std::slice::from_ref(&a)).await;
             assert_eq!(locks.paths.lock().unwrap().len(), 1);
         }
         // After dropping the first guard, acquiring a different path prunes the dead entry.
-        let _g2 = locks.acquire(false, std::slice::from_ref(&b)).await;
+        let _g2 = locks.acquire(std::slice::from_ref(&b)).await;
         assert_eq!(locks.paths.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
-    async fn workspace_locks_allows_disjoint_and_serializes_same_or_verify() {
+    async fn workspace_locks_serialize_same_file_and_exclusive_commits() {
         let dir = tempfile::tempdir().unwrap();
         let sub = dir.path().join("sub");
         std::fs::create_dir(&sub).unwrap();
@@ -2372,12 +2212,12 @@ mod tests {
         let locks = Arc::new(WorkspaceLocks::default());
 
         // Hold write lock on a.txt.
-        let guard_a = locks.acquire(false, std::slice::from_ref(&a)).await;
+        let guard_a = locks.acquire(std::slice::from_ref(&a)).await;
 
         // Disjoint write lock on b.txt succeeds immediately.
         let guard_b = tokio::time::timeout(
             Duration::from_millis(200),
-            locks.acquire(false, std::slice::from_ref(&b)),
+            locks.acquire(std::slice::from_ref(&b)),
         )
         .await
         .expect("disjoint path should not block");
@@ -2385,40 +2225,30 @@ mod tests {
         // Same canonical path via `sub/../a.txt` must block while guard_a is held.
         assert!(tokio::time::timeout(
             Duration::from_millis(50),
-            locks.acquire(false, std::slice::from_ref(&a_alias)),
+            locks.acquire(std::slice::from_ref(&a_alias)),
         )
         .await
         .is_err());
-
-        // Verify lock must block while write locks are held.
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), locks.acquire(true, &[]))
-                .await
-                .is_err()
-        );
 
         drop(guard_a);
         drop(guard_b);
 
-        // Verify lock now succeeds and blocks both writes and other verifies.
-        let verify_guard =
-            tokio::time::timeout(Duration::from_millis(200), locks.acquire(true, &[]))
-                .await
-                .expect("verify lock should succeed after writes drop");
-
-        assert!(tokio::time::timeout(
-            Duration::from_millis(50),
-            locks.acquire(false, std::slice::from_ref(&a)),
-        )
-        .await
-        .is_err());
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), locks.acquire(true, &[]))
-                .await
-                .is_err()
-        );
-
-        drop(verify_guard);
+        // An exclusive commit gate keeps every other commit out; shared ones
+        // only keep the exclusive one out.
+        let blocked = |r: std::result::Result<_, _>| r.is_err();
+        let wait = Duration::from_millis(50);
+        let shared = Arc::clone(&locks.commit_gate(false).lock)
+            .read_owned()
+            .await;
+        assert!(blocked(
+            tokio::time::timeout(wait, locks.acquire_exclusive()).await
+        ));
+        drop(shared);
+        let exclusive = locks.acquire_exclusive().await;
+        assert!(blocked(
+            tokio::time::timeout(wait, locks.acquire_exclusive()).await
+        ));
+        drop(exclusive);
     }
 
     #[tokio::test]
@@ -2437,13 +2267,13 @@ mod tests {
 
         let t1 = tokio::spawn(async move {
             for _ in 0..20 {
-                let _g = l1.acquire(false, &[a1.clone(), b1.clone()]).await;
+                let _g = l1.acquire(&[a1.clone(), b1.clone()]).await;
                 tokio::task::yield_now().await;
             }
         });
         let t2 = tokio::spawn(async move {
             for _ in 0..20 {
-                let _g = l2.acquire(false, &[b2.clone(), a2.clone()]).await;
+                let _g = l2.acquire(&[b2.clone(), a2.clone()]).await;
                 tokio::task::yield_now().await;
             }
         });
@@ -2559,7 +2389,7 @@ mod tests {
 
         // Hold an exclusive lock on the target file to verify conflicting selectors
         // fail fast without blocking on workspace lock acquisition.
-        let _guard = locks.acquire(false, std::slice::from_ref(&file)).await;
+        let _guard = locks.acquire(std::slice::from_ref(&file)).await;
 
         let reply = tokio::time::timeout(
             Duration::from_millis(200),
@@ -2652,13 +2482,24 @@ mod tests {
         if T::HAS_VERIFY {
             accepted_keys.extend(VerifyOptions::KEYS.iter().copied());
         }
+        // Older names still parse, but only one name per argument is advertised.
+        for &(primary, alias) in T::ALIAS_PAIRS {
+            accepted_keys.remove(primary);
+            assert!(
+                accepted_keys.contains(alias),
+                "alias `{alias}` not accepted"
+            );
+        }
+        if tool_name == "mercury_fill" {
+            accepted_keys.remove("file");
+        }
         assert_eq!(
             accepted_keys, schema_keys,
             "tool `{tool_name}` accepted keys and inputSchema properties drifted"
         );
         for &key in &struct_keys {
             assert!(
-                accepted_keys.contains(key) && T::is_allowed_key(key),
+                T::is_allowed_key(key),
                 "tool `{tool_name}` field `{key}` missing from accepted keys"
             );
         }
@@ -2671,15 +2512,17 @@ mod tests {
                 schema_keys.contains(alias),
                 "tool `{tool_name}` alias `{alias}` missing from inputSchema.properties"
             );
-            assert_eq!(
-                props[primary]["type"], props[alias]["type"],
-                "tool `{tool_name}` alias `{alias}` type mismatch with `{primary}`"
-            );
         }
 
         // Every serialized field's JSON type matches its inputSchema property type.
         for (key, val) in &serialized {
-            let prop_schema = &props[key];
+            let advertised = T::ALIAS_PAIRS
+                .iter()
+                .find(|(primary, _)| primary == key)
+                .map_or(key.as_str(), |(_, alias)| alias);
+            let Some(prop_schema) = props.get(advertised) else {
+                continue;
+            };
             let actual_type = json_value_type(val);
             assert!(
                 schema_allows_type(prop_schema, actual_type),
@@ -2720,8 +2563,9 @@ mod tests {
             panic!("tool `{tool_name}` failed to parse required-only args: {e:#}")
         });
 
-        // Omitting any required field fails parse_args.
-        for &req in &required {
+        // Omitting any required field fails parse_args. `mercury_fill` also takes
+        // the older `file`, so it checks for a missing target after parsing.
+        for &req in required.iter().filter(|_| tool_name != "mercury_fill") {
             let mut missing = minimal.clone();
             missing.remove(req);
             assert!(
@@ -2759,18 +2603,22 @@ mod tests {
     fn mcp_tool_schemas_match_argument_structs() {
         let tools_val = tool_list();
         let tools = tools_val.as_array().unwrap();
-        assert_eq!(tools.len(), 5);
+        assert_eq!(tools.len(), 6);
 
         let overrides = ExecOverrides {
             max_tokens: Some(128),
             temperature: Some(0.25),
             profile: Some("fast".into()),
+            provider: Some("openrouter".into()),
+            model: Some("qwen/qwen3-coder".into()),
+            max_cost: Some(0.05),
         };
         let verify = VerifyOptions {
             write: true,
             verify: Some("cargo check".into()),
             verify_timeout: Some(ops::DEFAULT_VERIFY_TIMEOUT_SECS),
             verify_retries: 0,
+            keep_passing: false,
         };
 
         assert_tool_contract(
@@ -2789,11 +2637,13 @@ mod tests {
                 overrides: overrides.clone(),
                 verify: verify.clone(),
                 skip_safety_guards: true,
+                patch: false,
                 require_clean_git: true,
                 auto_commit: Some(true),
                 commit_message: Some("custom commit".into()),
                 no_undo: true,
                 dry_run: true,
+                diff: DiffDetail::Stat,
             },
         );
 
@@ -2816,6 +2666,7 @@ mod tests {
                 commit_message: Some("custom fill".into()),
                 no_undo: true,
                 dry_run: true,
+                diff: DiffDetail::Stat,
             },
         );
 
@@ -2866,6 +2717,7 @@ mod tests {
                 commit_message: Some("custom batch".into()),
                 no_undo: true,
                 dry_run: true,
+                diff: DiffDetail::Stat,
             },
         );
 
@@ -2878,61 +2730,35 @@ mod tests {
             },
         );
 
-        // Verify mercury_batch jobs.items oneOf variants stay in sync with batch.rs allowlists.
+        assert_tool_contract(tools, "mercury_status", &StatusArgs {});
+
+        // The flat job schema covers exactly the keys batch.rs accepts.
         let batch_tool = tools
             .iter()
             .find(|t| t["name"] == "mercury_batch")
             .expect("mercury_batch in tool_list()");
         let items = &batch_tool["inputSchema"]["properties"]["jobs"]["items"];
-        assert_eq!(items["type"], "object");
-        let variants = items["oneOf"]
-            .as_array()
-            .expect("mercury_batch jobs.items must declare oneOf");
-        assert_eq!(variants.len(), 3, "expected edit, fill, gen variants");
-
-        let expected: [(&str, &[&str], &[&str]); 3] = [
-            ("edit", batch::EDIT_JOB_KEYS, &["op", "file", "instruction"]),
-            ("fill", batch::FILL_JOB_KEYS, &["op", "file"]),
-            ("gen", batch::GEN_JOB_KEYS, &["op", "prompt"]),
-        ];
-        for (op, op_keys, req_keys) in expected {
-            let variant = variants
-                .iter()
-                .find(|v| v["properties"]["op"]["const"] == op)
-                .unwrap_or_else(|| panic!("missing mercury_batch jobs oneOf variant for `{op}`"));
-            assert_eq!(variant["type"], "object");
-            assert_eq!(variant["additionalProperties"], false);
-            assert_eq!(variant["properties"]["op"]["type"], "string");
-            let schema_keys: std::collections::BTreeSet<&str> = variant["properties"]
-                .as_object()
-                .expect("variant.properties must be an object")
-                .keys()
-                .map(String::as_str)
-                .collect();
-            let parser_keys: std::collections::BTreeSet<&str> = op_keys
-                .iter()
-                .chain(ExecOverrides::KEYS.iter())
-                .copied()
-                .collect();
-            assert_eq!(
-                schema_keys, parser_keys,
-                "mercury_batch `{op}` oneOf schema keys drifted from batch.rs parser allowlist"
-            );
-            let required: Vec<&str> = variant["required"]
-                .as_array()
-                .expect("variant.required must be an array")
-                .iter()
-                .map(|v| v.as_str().expect("required entries must be strings"))
-                .collect();
-            assert_eq!(
-                required, req_keys,
-                "mercury_batch `{op}` required fields mismatch"
-            );
-        }
+        assert_eq!(items["additionalProperties"], false);
+        assert_eq!(items["required"], json!(["op"]));
+        let advertised: std::collections::BTreeSet<&str> = items["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let accepted: std::collections::BTreeSet<&str> = batch::EDIT_JOB_KEYS
+            .iter()
+            .chain(batch::FILL_JOB_KEYS)
+            .chain(batch::GEN_JOB_KEYS)
+            .chain(ExecOverrides::KEYS)
+            .copied()
+            .filter(|k| !["context_files", "code_only"].contains(k))
+            .collect();
+        assert_eq!(advertised, accepted);
     }
 
     #[test]
-    fn mcp_tool_schemas_avoid_top_level_one_of_and_document_dry_run_preview() {
+    fn mcp_tool_schemas_avoid_top_level_one_of_and_empty_targets() {
         let tools_val = tool_list();
         let tools = tools_val.as_array().unwrap();
         for tool in tools {
@@ -2964,10 +2790,6 @@ mod tests {
 
         let fill_tool = tool_by_name("mercury_fill");
         assert_eq!(
-            fill_tool["inputSchema"]["properties"]["file"]["minLength"],
-            1
-        );
-        assert_eq!(
             fill_tool["inputSchema"]["properties"]["files"]["minItems"],
             1
         );
@@ -2995,23 +2817,6 @@ mod tests {
             fill_dry_run_desc.contains("resolved marker lines")
                 && fill_dry_run_desc.contains("assembled prompts"),
             "unexpected mercury_fill dry_run description: {fill_dry_run_desc}"
-        );
-
-        let dry_run_props = &fill_tool["outputSchema"]["properties"]["files"]["items"]
-            ["properties"]["dry_run"]["properties"];
-        let line_desc = dry_run_props["line"]["description"]
-            .as_str()
-            .expect("dry_run_preview_schema.line missing description");
-        assert!(
-            line_desc.contains("1-based") && line_desc.contains("single-marker"),
-            "unexpected dry_run_preview_schema.line description: {line_desc}"
-        );
-        let lines_desc = dry_run_props["lines"]["description"]
-            .as_str()
-            .expect("dry_run_preview_schema.lines missing description");
-        assert!(
-            lines_desc.contains("START:END") && lines_desc.contains("comma-separated"),
-            "unexpected dry_run_preview_schema.lines description: {lines_desc}"
         );
     }
 
@@ -3556,7 +3361,7 @@ mod tests {
         let locks = WorkspaceLocks::default();
 
         // Hold an exclusive workspace lock to confirm multi-file `lines` fails fast without blocking.
-        let _guard = locks.acquire(true, &[]).await;
+        let _guard = locks.acquire_exclusive().await;
 
         let reply = tokio::time::timeout(
             Duration::from_millis(200),
@@ -3606,7 +3411,7 @@ mod tests {
         let locks = Arc::new(WorkspaceLocks::default());
 
         // Hold a per-file lock on the expanded file `a.rs` (not the directory path).
-        let guard = locks.acquire(false, std::slice::from_ref(&a)).await;
+        let guard = locks.acquire(std::slice::from_ref(&a)).await;
 
         let locks_clone = Arc::clone(&locks);
         let dir_str = dir.path().to_string_lossy().into_owned();
@@ -3666,7 +3471,7 @@ mod tests {
         let locks = WorkspaceLocks::default();
 
         // Hold an exclusive verify lock on the workspace; dry-run calls must never block on it.
-        let _guard = locks.acquire(true, &[]).await;
+        let _guard = locks.acquire_exclusive().await;
 
         let calls = [
             json!({
@@ -3869,6 +3674,116 @@ mod tests {
             allowed["result"]["structuredContent"]["results"][0]["changed"],
             true
         );
+    }
+
+    #[tokio::test]
+    async fn mercury_status_reports_redacted_config_and_rejects_extra_args() {
+        let cfg_toml = r#"
+default = "fast"
+fallback = ["fast", "missing"]
+max_cost_usd = 0.50
+
+[providers.fast]
+base_url = "https://alice:top-secret-pass@example.test/v1?api_key=leak-me&ok=1"
+model = "llada-fast"
+diffusion = true
+price_in_per_mtok = 0.14
+price_out_per_mtok = 0.40
+
+[providers.fast.extra]
+auth_token = "extra-secret-val"
+steps = 16
+
+[providers.fast.profiles.quick]
+steps = 8
+api_key = "profile-secret-val"
+
+[providers.missing]
+base_url = "https://missing.example.test/v1"
+model = "fallback-model"
+diffusion = false
+api_key_env = "MERCURY_TEST_MISSING_STATUS_KEY_999"
+"#;
+        let file: crate::config::ConfigFile = toml::from_str(cfg_toml).unwrap();
+        let cfg = crate::config::Config::from_file(file, Vec::new()).unwrap();
+        let candidates = cfg.candidates(Some("fast")).unwrap();
+        let client = Client::new(candidates, Ledger::new(Some(0.25)))
+            .with_config(Arc::new(cfg))
+            .with_optional_profile(Some("quick"))
+            .unwrap();
+        let mut base = default_options(4);
+        base.instructions = Some("Keep diffs minimal.".into());
+
+        let reply = handle(
+            &client,
+            &base,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_status",
+                    "arguments": {}
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(reply["result"]["isError"], false, "reply: {reply}");
+        let body = &reply["result"]["structuredContent"];
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["default"], "fast");
+        assert_eq!(body["fallback"], json!(["fast", "missing"]));
+        assert_eq!(body["active_profile"], "quick");
+        assert_eq!(body["max_cost_usd"], 0.25);
+        assert_eq!(body["concurrency"], 4);
+        assert_eq!(body["dry_run"], false);
+        assert_eq!(body["instructions_active"], true);
+        assert_eq!(body["ready_providers"], json!(["fast"]));
+        assert_eq!(body["active_chain"][0]["provider"], "fast");
+        assert_eq!(body["active_chain"][0]["model"], "llada-fast");
+
+        let serialized = serde_json::to_string(&reply).unwrap();
+        for secret in [
+            "top-secret-pass",
+            "leak-me",
+            "extra-secret-val",
+            "profile-secret-val",
+        ] {
+            assert!(
+                !serialized.contains(secret),
+                "mercury_status leaked secret `{secret}` in: {serialized}"
+            );
+        }
+
+        let providers = body["providers"].as_array().unwrap();
+        let fast = providers.iter().find(|p| p["name"] == "fast").unwrap();
+        assert_eq!(fast["ready"], true);
+        assert_eq!(fast["profiles"], json!(["quick"]));
+        assert_eq!(fast["price_in_per_mtok"], 0.14);
+        assert_eq!(fast["price_out_per_mtok"], 0.40);
+        assert_eq!(fast["extra"]["auth_token"], "[REDACTED]");
+        assert_eq!(fast["profile_params"]["quick"]["api_key"], "[REDACTED]");
+        assert!(fast["base_url"].as_str().unwrap().contains("[REDACTED]"));
+
+        // Passing unknown arguments to mercury_status returns -32602 InvalidParams.
+        let bad = handle(
+            &client,
+            &base,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_status",
+                    "arguments": { "provider": "fast" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad["error"]["code"], -32602);
     }
 
     #[tokio::test]
@@ -4354,7 +4269,7 @@ mod tests {
         let base = default_options(1);
         let locks = WorkspaceLocks::default();
         // Hold an exclusive workspace lock to verify -32602 parameter errors fail fast without blocking.
-        let _guard = locks.acquire(true, &[]).await;
+        let _guard = locks.acquire_exclusive().await;
 
         let invalid_cases = [
             // Unknown profile across all four tools
@@ -4521,8 +4436,8 @@ mod tests {
         let base = default_options(1);
         let locks = Arc::new(WorkspaceLocks::default());
 
-        // Hold a shared write lock on a file.
-        let write_guard = locks.acquire(false, std::slice::from_ref(&file)).await;
+        // Another call is writing right now.
+        let write_guard = Arc::clone(&locks.workspace).read_owned().await;
 
         // `mercury_undo` with `dry_run: true` does NOT wait for the exclusive lock.
         let dry_reply = tokio::time::timeout(
