@@ -18,6 +18,7 @@ Notable changes to mercury. The format follows [Keep a Changelog](https://keepac
 
 - `edit --symbol NAME` and `--regex PATTERN` rewrite one region, in one file or many. `edit --patch` returns only changed lines.
 - `edit`, `fill` and `--context` take directories and globs that follow `.gitignore`. `--include-ignored` brings back ignored and hidden files.
+- A target that starts with `!` leaves files out: `mercury edit src "!src/generated" -i "..."`.
 - `edit -` and `fill -` read a file from stdin and print the result, with `--filename` to say what it is.
 - `fill` takes several files and several markers per file. `fill --watch` fills markers each time you save.
 - `--confirm` asks about each changed file before writing it.
@@ -34,6 +35,7 @@ Notable changes to mercury. The format follows [Keep a Changelog](https://keepac
 
 - `--fail-fast`, and `--failed-out FILE` to save the jobs that need another run.
 - A `gen` job with a `file` writes the answer there, under the same check, rollback and undo as an edit. An agent can have new files written without reading them back.
+- `--context` for the whole batch, and the total `usage` in its `--json` report.
 - Jobs can set their own provider, model, profile, cost limit, system text and region.
 
 **MCP server**
@@ -73,6 +75,7 @@ Notable changes to mercury. The format follows [Keep a Changelog](https://keepac
 - Files that cannot be restored after a failed check are reported, and the exit code is 1.
 - Two processes saving chat history at once no longer fail on Windows.
 - A provider priced at zero no longer fails a `--max-cost` run, and `stream_options = false` in `extra` is respected.
+- `init --mcp` no longer asks you to export an API key that is already saved with `mercury keys set`.
 - `doctor` honors `--profile` and `--extra`.
 
 ## [2.0.0-alpha.2] - 2026-12-16

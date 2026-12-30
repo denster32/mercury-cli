@@ -43,6 +43,8 @@ Every command and flag is listed in [CLI.md](CLI.md), which is generated from `-
 
 Targets and `--context` take files, directories and globs (`*`, `**`, `?`, `[...]`). Quote globs so your shell leaves them alone. Expansion follows `.gitignore`, skips hidden files, `.git`, `target` and `node_modules`, and stops with an error above 64 files. `--include-ignored` brings back ignored and hidden files.
 
+A target that starts with `!` leaves files out, with the rules of a `.gitignore` line: `mercury edit src "!src/generated" "!*.lock" -i "..."`. This works for `edit`, `fill`, `fill --watch` and the `files` of the MCP tools. In an interactive bash, quote it with single quotes.
+
 `--context` files are read-only reference for the model, up to 512 KiB in total. On the command line it also takes `http://` and `https://` URLs, except private and loopback addresses. The MCP server does not fetch URLs.
 
 `-` as the target reads one file from stdin and prints the result, for use as an editor filter. Add `--filename` so mercury knows the language.
@@ -86,6 +88,8 @@ One JSON object per line. `op` is `edit`, `fill` or `gen`. `id` is optional and 
 | `provider`, `model`, `profile`, `temperature`, `max_tokens`, `max_cost` | all | Override the batch for this job. |
 
 A `gen` job with a `file` creates that file, or replaces it, under the same rules as an edit: a diff until `--write` or `--verify`, removed again when the check fails, and undone by `mercury undo`. New files report `created: true`. In anything but Markdown, only the code of the answer is kept.
+
+`--context` on the batch gives every job the same reference files, on top of its own.
 
 Two jobs that change the same file are refused, since one would undo the other. `--fail-fast` starts no new jobs after the first failure. `--failed-out PATH` saves the lines that failed, were skipped or were reverted, ready for `mercury batch PATH`; the file is empty when everything worked. Results are one JSON object per line, or a single object with `--json`.
 
@@ -200,7 +204,7 @@ diffusion = true
 
 `--json` works on every command except `chat`, `completions`, `gen --stream` and `mcp`. Reports go to stdout, everything else to stderr.
 
-`edit` and `fill` print one object with `ok`, `files`, `usage` and, when they apply, `verify` and `commit`. Each file has `path`, `ok`, `changed`, `written`, `reverted`, `diff` and, on failure, `error` with the fields below. `usage` holds the tokens and `cost_usd`. `verify` holds `command`, `passed`, `output_tail`, and the retry and keep-passing details. `gen` prints `ok`, `output`, `truncated` and `meta`.
+`edit` and `fill` print one object with `ok`, `files`, `usage` and, when they apply, `verify` and `commit`. Each file has `path`, `ok`, `changed`, `written`, `reverted`, `diff` and, on failure, `error` with the fields below. `usage` holds the tokens and `cost_usd`. `verify` holds `command`, `passed`, `output_tail`, and the retry and keep-passing details. `batch` prints `ok`, `results` and `usage`. `gen` prints `ok`, `output`, `truncated` and `meta`.
 
 ## Exit codes
 
@@ -270,7 +274,7 @@ Results carry the same report twice, as `structuredContent` and as compact JSON 
 
 | Parameter | Type | Default | Tools | Description |
 |---|---|---|---|---|
-| `context` | `string[]` | `[]` | all | Read-only reference files, directories or globs. `context_files` still works. In a batch, set it per job. |
+| `context` | `string[]` | `[]` | all | Read-only reference files, directories or globs. `context_files` still works. A batch can set it for all jobs, and each job can add its own. |
 | `include_ignored` | `boolean` | `false` | all | Let directories and globs match gitignored and hidden files. In a batch, set it per job. |
 | `system` | `string` | — | all | Extra system instructions. In a batch, set it per job. |
 | `no_instructions` | `boolean` | `false` | all | Skip the project's configured instructions. |
@@ -298,7 +302,7 @@ Apply one instruction to one or more files in parallel.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `files` | `string[]` | required | Files, directories or globs (`.gitignore`-aware, at most 64 from expansion). |
+| `files` | `string[]` | required | Files, directories or globs (`.gitignore`-aware, at most 64 from expansion). `!pattern` leaves files out. |
 | `instruction` | `string` | required | The exact change to make. |
 | `lines` | `string` | — | Rewrite only `START:END` (1-based, inclusive) of a single file. |
 | `symbol` | `string` | — | Rewrite only this function, class or type. |
@@ -312,7 +316,7 @@ Write the code for every `MERCURY:FILL` line in the given files.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `files` | `string[]` | required | Files, directories or globs. The older `file` (one path) still works. |
+| `files` | `string[]` | required | Files, directories or globs, and `!pattern` to leave files out. The older `file` (one path) still works. |
 | `hint` | `string` | — | What belongs in the hole, if the marker line does not say. |
 | `marker` | `string` | `"MERCURY:FILL"` | Marker text to look for. |
 

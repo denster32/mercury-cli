@@ -22,7 +22,7 @@ use crate::ops::{
     self, DryRunPreview, ExecOverrides, FileJob, FileReport, FileTask, ProgressEvent, RunOptions,
     VerifyReport,
 };
-use crate::provider::Client;
+use crate::provider::{Client, Usage};
 use crate::tasks::{self, CompiledSchema, GenRequest, SchemaInput};
 use crate::UsageError;
 
@@ -239,6 +239,19 @@ pub struct BatchReport {
 }
 
 impl BatchReport {
+    /// Tokens and cost of every job that called a model.
+    fn usage(&self) -> Usage {
+        let mut total = Usage::default();
+        for used in self.results.iter().map(|r| &r["meta"]["usage"]) {
+            total.add(&Usage {
+                prompt_tokens: used["prompt_tokens"].as_u64().unwrap_or(0),
+                completion_tokens: used["completion_tokens"].as_u64().unwrap_or(0),
+                cost_usd: used["cost_usd"].as_f64(),
+            });
+        }
+        total
+    }
+
     pub fn to_json_envelope(&self, dry_run: bool) -> Result<(Value, bool)> {
         let verify_ok = self.verify.as_ref().is_none_or(|v| v.passed);
         let ok = verify_ok
@@ -247,7 +260,7 @@ impl BatchReport {
                 .results
                 .iter()
                 .all(|r| r["ok"].as_bool().unwrap_or(false));
-        let mut body = json!({ "ok": ok, "results": self.results });
+        let mut body = json!({ "ok": ok, "results": self.results, "usage": self.usage() });
         if dry_run {
             body["dry_run"] = json!(true);
         }

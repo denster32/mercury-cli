@@ -212,7 +212,7 @@ enum Command {
     },
     /// Apply one instruction to one or more files, directories, or globs (in parallel), or `-` to filter stdin to stdout. Prints diffs unless --write.
     Edit {
-        /// Target file, directory, or glob patterns to edit (`-` reads a single file from stdin and writes the edited code to stdout).
+        /// Target file, directory, or glob patterns to edit; `!PATTERN` leaves files out (`-` reads a single file from stdin and writes the edited code to stdout).
         #[arg(required = true)]
         files: Vec<PathBuf>,
         /// Virtual file path when reading target source from stdin (`-`), used for language detection and diff headers.
@@ -272,7 +272,7 @@ enum Command {
     },
     /// Fill lines containing the marker (default MERCURY:FILL) in one or more files, directories, or globs (in parallel), or `-` to filter stdin to stdout.
     Fill {
-        /// Target file, directory, or glob patterns to fill (`-` reads a single file from stdin and writes the filled code to stdout; or files, directories, or globs to watch when --watch is set, defaulting to `.`).
+        /// Target file, directory, or glob patterns to fill; `!PATTERN` leaves files out (`-` reads a single file from stdin and writes the filled code to stdout; or files, directories, or globs to watch when --watch is set, defaulting to `.`).
         #[arg(required_unless_present = "watch")]
         files: Vec<PathBuf>,
         /// Virtual file path when reading target source from stdin (`-`), used for language detection and diff headers.
@@ -316,6 +316,9 @@ enum Command {
     /// Run many edit/fill/gen jobs from a JSONL file (`-` or omitted: stdin). Emits JSONL (one JSON object with --json).
     Batch {
         file: Option<PathBuf>,
+        /// Read-only reference file, directory, glob pattern, or HTTP(S) URL for every job (repeatable).
+        #[arg(short, long)]
+        context: Vec<PathBuf>,
         /// Skip project and global config instructions for all jobs in this batch.
         #[arg(long)]
         no_instructions: bool,
@@ -1819,12 +1822,20 @@ async fn run_init(
         } else {
             println!("{} already up to date (mcp: {})", report.path, report.host);
         }
-        if !json && !quiet && report.env_keys.is_empty() {
-            println!(
-                "\nNote: no provider environment variables were forwarded.\nNext steps:\n  1. Export a provider key or local server URL:\n     export ZENMUX_API_KEY=...      # hosted LLaDA 2.1 diffusion LLM\n     export OPENROUTER_API_KEY=...  # fast autoregressive fallback\n     export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server\n  2. Re-run `mercury init --mcp {}{} --force` to forward them, then run `mercury doctor` to verify your setup.",
-                report.host,
-                if global { " --global" } else { "" },
-            );
+        if !json && !quiet {
+            let flag = if global { " --global" } else { "" };
+            if cfg.providers.keys().any(|name| cfg.is_provider_ready(name)) {
+                println!("\nRun `mercury doctor` to check that a model answers.");
+            } else {
+                println!(
+                    "\nNo provider is set up yet. Do one of these, then run `mercury doctor`:\n  \
+                     mercury keys set zenmux        # hosted LLaDA 2.1 diffusion LLM\n  \
+                     mercury keys set openrouter    # fast autoregressive fallback\n  \
+                     export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server; then \
+                     run `mercury init --mcp {}{flag} --force` again to pass it on",
+                    report.host,
+                );
+            }
         }
         return Ok(exit::OK);
     }
@@ -2639,6 +2650,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
         }
         Command::Batch {
             file,
+            context,
             no_instructions,
             no_edit_guards,
             failed_out,
@@ -2677,8 +2689,12 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     .collect();
                 undo::check_clean_git(&targets).await?;
             }
+            let context =
+                ops::read_context_with_options(&context, ops::ContextOptions::with_urls(false))
+                    .await?;
             let client = ctx.client()?;
             let opts = RunOptions {
+                context,
                 dry_run: ctx.g.dry_run,
                 concurrency: ctx.concurrency(),
                 instructions: (!no_instructions)
@@ -5852,6 +5868,7 @@ mod tests {
     fn batch_tty_formats_json_and_plain() {
         for file in [None, Some(PathBuf::from("-"))] {
             let cmd = Command::Batch {
+                context: vec![],
                 file,
                 no_instructions: false,
                 no_edit_guards: false,
@@ -5892,6 +5909,7 @@ mod tests {
         }
 
         let with_file = Command::Batch {
+            context: vec![],
             file: Some(PathBuf::from("jobs.jsonl")),
             no_instructions: false,
             no_edit_guards: false,
@@ -7237,6 +7255,7 @@ mod tests {
             apply: confirm_apply.clone(),
         };
         let batch_file_cmd = Command::Batch {
+            context: vec![],
             file: Some(PathBuf::from("jobs.jsonl")),
             no_instructions: false,
             no_edit_guards: false,
@@ -7367,6 +7386,7 @@ mod tests {
         // 5. batch reading from stdin (None or "-") with --confirm fails.
         for file in [None, Some(PathBuf::from("-"))] {
             let batch_stdin = Command::Batch {
+                context: vec![],
                 file,
                 no_instructions: false,
                 no_edit_guards: false,

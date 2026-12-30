@@ -10,6 +10,7 @@ use std::time::SystemTime;
 
 use anyhow::{bail, Result};
 
+use crate::exclude::Excludes;
 use crate::ops::{self, RunReport};
 
 pub const DEFAULT_INTERVAL_MS: u64 = 400;
@@ -173,6 +174,7 @@ fn scan_dir_target<F>(
 
 pub struct WatchState {
     targets: Vec<WatchTarget>,
+    excludes: Excludes,
     include_ignored: bool,
     marker: String,
     seen: HashMap<PathBuf, FileStamp>,
@@ -182,6 +184,10 @@ pub struct WatchState {
 
 impl WatchState {
     pub fn new(roots: Vec<PathBuf>, include_ignored: bool, marker: String) -> Result<Self> {
+        let (mut roots, excludes) = Excludes::split(&roots)?;
+        if roots.is_empty() {
+            roots.push(PathBuf::from("."));
+        }
         let mut targets = Vec::with_capacity(roots.len());
         for root in roots {
             let meta = std::fs::metadata(&root).ok();
@@ -211,9 +217,11 @@ impl WatchState {
                 bail!("watch path does not exist: {}", root.display());
             }
         }
-        let seen = scan_watched_paths(&targets, include_ignored);
+        let mut seen = scan_watched_paths(&targets, include_ignored);
+        seen.retain(|path, _| !excludes.contains(path));
         Ok(Self {
             targets,
+            excludes,
             include_ignored,
             marker,
             seen,
@@ -229,7 +237,8 @@ impl WatchState {
     /// Poll watched paths once. Changes enter `pending` and are dispatched after
     /// one quiet poll cycle (debounce). Files without `marker` are skipped silently.
     pub fn poll(&mut self) -> Vec<TriggeredFile> {
-        let current = scan_watched_paths(&self.targets, self.include_ignored);
+        let mut current = scan_watched_paths(&self.targets, self.include_ignored);
+        current.retain(|path, _| !self.excludes.contains(path));
         self.seen.retain(|p, _| current.contains_key(p));
         self.pending.retain(|p, _| current.contains_key(p));
         self.suppressed.retain(|p, _| current.contains_key(p));

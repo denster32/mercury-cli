@@ -14,6 +14,7 @@ pub mod cache;
 pub mod chat;
 pub mod config;
 pub mod conversations;
+mod exclude;
 pub mod init_wizard;
 pub mod keys;
 pub mod logs;

@@ -177,7 +177,7 @@ pub(crate) fn tool_list() -> Value {
                     merge(&[&file_fields, &errors]),
                     &["path", "ok", "changed", "written"],
                 )},
-                "usage": usage,
+                "usage": &usage,
                 "wall_ms": {"type": "integer"}
             }),
         ]),
@@ -193,9 +193,9 @@ pub(crate) fn tool_list() -> Value {
                     &errors,
                 ]),
                 &["id", "ok"],
-            )}}),
+            )}, "usage": usage}),
         ]),
-        &["ok", "results"],
+        &["ok", "results", "usage"],
     );
     let gen_report = report(
         merge(&[
@@ -252,7 +252,7 @@ pub(crate) fn tool_list() -> Value {
         ],
     );
 
-    let files = json!({"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "Files, directories or globs."});
+    let files = json!({"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "Files, directories or globs. `!pattern` leaves files out."});
     let job = object(
         &[
             &json!({
@@ -327,6 +327,7 @@ pub(crate) fn tool_list() -> Value {
                 &[
                     &json!({
                         "jobs": {"type": "array", "minItems": 1, "items": job},
+                        "context": strings("Read-only reference files, directories or globs for every job."),
                         "fail_fast": flag("Start no new jobs after the first failure."),
                         "no_instructions": flag("Skip the project's configured instructions."),
                         "skip_safety_guards": flag("Allow large deletions and removed imports.")

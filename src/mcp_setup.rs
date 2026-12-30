@@ -26,6 +26,7 @@ const RUNTIME_OVERRIDE_ENV_VARS: &[&str] = &[
     "MERCURY_MODEL",
     "MERCURY_PROFILE",
     "MERCURY_CONFIG",
+    "MERCURY_KEYS_FILE",
 ];
 
 const REDACTED_VALUE: &str = "<redacted>";
