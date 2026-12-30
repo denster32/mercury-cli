@@ -29864,3 +29864,67 @@ fn batch_shares_context_and_adds_up_usage() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_stopped_batch_saves_the_jobs_it_never_ran() {
+    let dir = tempfile::tempdir().unwrap();
+    // The first job is done at once, the second never.
+    let stub = Stub::start(|req, _| {
+        if !user_prompt(req).contains("job 0") {
+            std::thread::sleep(Duration::from_secs(20));
+        }
+        (200, reply("ok"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let jobs: Vec<String> = (0..5)
+        .map(|i| json!({"op": "gen", "prompt": format!("job {i}")}).to_string())
+        .collect();
+    std::fs::write(dir.path().join("jobs.jsonl"), jobs.join("\n")).unwrap();
+    let child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("mercury"))
+        .current_dir(dir.path())
+        .env("MERCURY_CONFIG", &cfg)
+        .env("MERCURY_NO_LOG", "1")
+        .args([
+            "-j",
+            "1",
+            "batch",
+            "jobs.jsonl",
+            "--failed-out",
+            "failed.jsonl",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while stub.requests.lock().unwrap().len() < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the batch did not start"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // SAFETY: signals the child process spawned above.
+    assert_eq!(
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) },
+        0
+    );
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(130));
+    let results: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(results.len(), 5);
+    for (i, result) in results.iter().enumerate() {
+        assert_eq!(result["id"], i);
+        assert_eq!(result["ok"], i == 0);
+    }
+    assert_eq!(results[4]["error_code"], "cancelled");
+    let saved = std::fs::read_to_string(dir.path().join("failed.jsonl")).unwrap();
+    let left: Vec<&str> = saved.lines().collect();
+    assert_eq!(left, [&jobs[1], &jobs[2], &jobs[3], &jobs[4]]);
+}

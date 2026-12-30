@@ -1010,10 +1010,11 @@ where
     let stop = AtomicBool::new(false);
     let fail_fast = opts.fail_fast;
     let labels: Vec<String> = jobs.iter().map(job_progress_label).collect();
+    let ids: Vec<Value> = jobs.iter().map(|j| j.id().clone()).collect();
     let total = labels.len();
     let mut completed = 0usize;
     let mut failed_count = 0usize;
-    let outcomes: Vec<JobOutcome> = ops::run_unordered_in_order_with_stop_and_progress(
+    let finished = ops::run_unordered_in_order_with_stop_and_progress(
         jobs.into_iter().zip(dups),
         concurrency,
         &stop,
@@ -1267,7 +1268,15 @@ where
         }),
     )
     .await;
-    outcomes
+    // Report the jobs a stop signal cut short too: `--failed-out` is written
+    // from the results, and a job missing there would never be run again.
+    ops::fill_gaps(finished, total, |i| {
+        JobOutcome::Json(job_error_json(
+            &ids[i],
+            ops::NOT_RUN_MSG,
+            &crate::ErrorInfo::cancelled(),
+        ))
+    })
 }
 
 fn job_error_json(id: &Value, msg: impl Into<String>, info: &crate::ErrorInfo) -> Value {
