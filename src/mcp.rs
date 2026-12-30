@@ -25,6 +25,7 @@ use tokio::task::JoinSet;
 
 use crate::batch;
 use crate::config;
+use crate::mcp_schema::tool_list;
 use crate::ops::{self, ExecOverrides, FileJob, FileTask, RunOptions, VerifyOptions};
 use crate::provider::Client;
 use crate::tasks::{self, GenRequest, SchemaInput};
@@ -366,582 +367,34 @@ impl WorkspaceLocks {
     }
 }
 
-fn tool_list() -> Value {
-    let usage_schema = json!({
-        "type": "object",
-        "properties": {
-            "prompt_tokens": {"type": "integer"},
-            "completion_tokens": {"type": "integer"},
-            "cost_usd": {"type": "number"}
-        },
-        "required": ["prompt_tokens", "completion_tokens"]
-    });
-    let meta_schema = json!({
-        "type": "object",
-        "properties": {
-            "provider": {"type": "string"},
-            "model": {"type": "string"},
-            "diffusion": {"type": "boolean"},
-            "latency_ms": {"type": "integer"},
-            "tokens_per_sec": {"type": "number"},
-            "usage": usage_schema,
-            "fell_back_from": {"type": "array", "items": {"type": "string"}},
-            "cached": {"type": "boolean"}
-        },
-        "required": ["provider", "model", "diffusion", "latency_ms", "usage"]
-    });
-    let verify_schema = json!({
-        "type": "object",
-        "properties": {
-            "command": {"type": "string"},
-            "passed": {"type": "boolean"},
-            "exit_code": {"type": ["integer", "null"]},
-            "duration_ms": {"type": "integer"},
-            "output_tail": {"type": "string"},
-            "revert_errors": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "path": {"type": "string"},
-                        "error": {"type": "string"}
-                    },
-                    "required": ["path", "error"]
+/// How much of each change a tool result carries back to the calling agent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum DiffDetail {
+    #[default]
+    Full,
+    Stat,
+}
+
+impl DiffDetail {
+    /// Replace each entry's `diff` with line counts when only `stat` was asked for.
+    fn apply(self, report: &mut Value) {
+        if self == Self::Full {
+            return;
+        }
+        for list in ["files", "results"] {
+            let Some(entries) = report.get_mut(list).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for entry in entries.iter_mut().filter_map(Value::as_object_mut) {
+                if let Some(Value::String(diff)) = entry.remove("diff") {
+                    let (added, removed) = tasks::diff_stats(&diff);
+                    entry.insert("added".into(), added.into());
+                    entry.insert("removed".into(), removed.into());
                 }
             }
-        },
-        "required": ["command", "passed", "exit_code", "duration_ms", "output_tail"]
-    });
-    let message_schema = json!({
-        "type": "object",
-        "properties": {
-            "role": {"type": "string"},
-            "content": {"type": "string"}
-        },
-        "required": ["role", "content"]
-    });
-    let dry_run_preview_schema = json!({
-        "type": "object",
-        "properties": {
-            "provider": {"type": "string"},
-            "model": {"type": "string"},
-            "diffusion": {"type": "boolean"},
-            "prompt_tokens": {"type": "integer"},
-            "max_completion_tokens": {"type": "integer"},
-            "cost_usd": {"type": ["number", "null"]},
-            "lines": {
-                "type": "string",
-                "description": "Resolved 1-based inclusive START:END line range for edits, or comma-separated 1-based line numbers for multi-marker fills."
-            },
-            "line": {
-                "type": "integer",
-                "description": "Resolved 1-based line number for a single-marker fill."
-            },
-            "messages": {"type": "array", "items": message_schema}
-        },
-        "required": [
-            "provider",
-            "model",
-            "diffusion",
-            "prompt_tokens",
-            "max_completion_tokens",
-            "cost_usd",
-            "messages"
-        ]
-    });
-    let file_report_schema = json!({
-        "type": "object",
-        "properties": {
-            "path": {"type": "string"},
-            "ok": {"type": "boolean"},
-            "changed": {"type": "boolean"},
-            "written": {"type": "boolean"},
-            "reverted": {"type": "boolean"},
-            "diff": {"type": "string"},
-            "error": {"type": "string"},
-            "error_code": {"type": "string"},
-            "retryable": {"type": "boolean"},
-            "retry_after_ms": {"type": "integer"},
-            "http_status": {"type": "integer"},
-            "provider": {"type": "string"},
-            "meta": meta_schema,
-            "dry_run": dry_run_preview_schema
-        },
-        "required": ["path", "ok", "changed", "written"]
-    });
-    let commit_schema = json!({
-        "type": "object",
-        "properties": {
-            "hash": {"type": "string"},
-            "message": {"type": "string"}
-        },
-        "required": ["hash", "message"]
-    });
-    let run_report_schema = json!({
-        "type": "object",
-        "properties": {
-            "ok": {"type": "boolean"},
-            "dry_run": {"type": "boolean"},
-            "files": {"type": "array", "items": file_report_schema},
-            "verify": verify_schema,
-            "commit": commit_schema,
-            "error": {"type": "string"},
-            "usage": usage_schema,
-            "wall_ms": {"type": "integer"}
-        },
-        "required": ["ok", "files", "usage", "wall_ms"]
-    });
-    let gen_schema = json!({
-        "type": "object",
-        "properties": {
-            "ok": {"type": "boolean"},
-            "dry_run": {"type": "boolean"},
-            "output": {"type": "string"},
-            "output_path": {"type": "string"},
-            "written": {"type": "boolean"},
-            "reverted": {"type": "boolean"},
-            "truncated": {"type": "boolean"},
-            "error": {"type": "string"},
-            "error_code": {"type": "string"},
-            "retryable": {"type": "boolean"},
-            "retry_after_ms": {"type": "integer"},
-            "http_status": {"type": "integer"},
-            "meta": meta_schema,
-            "verify": verify_schema,
-            "provider": {"type": "string"},
-            "model": {"type": "string"},
-            "diffusion": {"type": "boolean"},
-            "prompt_tokens": {"type": "integer"},
-            "max_completion_tokens": {"type": "integer"},
-            "cost_usd": {"type": ["number", "null"]},
-            "messages": {"type": "array", "items": message_schema}
-        },
-        "required": ["ok"]
-    });
-    let batch_schema = json!({
-        "type": "object",
-        "properties": {
-            "ok": {"type": "boolean"},
-            "dry_run": {"type": "boolean"},
-            "results": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "id": {},
-                        "ok": {"type": "boolean"},
-                        "path": {"type": "string"},
-                        "output_path": {"type": "string"},
-                        "changed": {"type": "boolean"},
-                        "written": {"type": "boolean"},
-                        "reverted": {"type": "boolean"},
-                        "diff": {"type": "string"},
-                        "output": {"type": "string"},
-                        "truncated": {"type": "boolean"},
-                        "error": {"type": "string"},
-                        "error_code": {"type": "string"},
-                        "retryable": {"type": "boolean"},
-                        "retry_after_ms": {"type": "integer"},
-                        "http_status": {"type": "integer"},
-                        "provider": {"type": "string"},
-                        "meta": meta_schema,
-                        "dry_run": dry_run_preview_schema
-                    },
-                    "required": ["id", "ok"]
-                }
-            },
-            "verify": verify_schema,
-            "commit": commit_schema,
-            "error": {"type": "string"}
-        },
-        "required": ["ok", "results"]
-    });
-    let status_provider_schema = json!({
-        "type": "object",
-        "properties": {
-            "name": {"type": "string"},
-            "base_url": {"type": "string"},
-            "model": {"type": "string"},
-            "diffusion": {"type": "boolean"},
-            "api_key_env": {"type": ["string", "null"]},
-            "api_key_set": {"type": "boolean"},
-            "ready": {"type": "boolean"},
-            "price_in_per_mtok": {"type": ["number", "null"]},
-            "price_out_per_mtok": {"type": ["number", "null"]},
-            "request_usage_cost": {"type": "boolean"},
-            "timeout_secs": {"type": ["integer", "null"]},
-            "profiles": {"type": "array", "items": {"type": "string"}},
-            "extra": {"type": "object"},
-            "profile_params": {"type": "object"}
-        },
-        "required": [
-            "name",
-            "base_url",
-            "model",
-            "diffusion",
-            "api_key_env",
-            "api_key_set",
-            "ready",
-            "price_in_per_mtok",
-            "price_out_per_mtok",
-            "request_usage_cost",
-            "timeout_secs",
-            "profiles",
-            "extra",
-            "profile_params"
-        ]
-    });
-    let status_chain_entry_schema = json!({
-        "type": "object",
-        "properties": {
-            "provider": {"type": "string"},
-            "model": {"type": "string"},
-            "diffusion": {"type": "boolean"}
-        },
-        "required": ["provider", "model", "diffusion"]
-    });
-    let status_schema = json!({
-        "type": "object",
-        "properties": {
-            "ok": {"type": "boolean"},
-            "default": {"type": "string"},
-            "fallback": {"type": "array", "items": {"type": "string"}},
-            "active_chain": {"type": "array", "items": status_chain_entry_schema},
-            "active_profile": {"type": ["string", "null"]},
-            "max_cost_usd": {"type": ["number", "null"]},
-            "concurrency": {"type": "integer"},
-            "dry_run": {"type": "boolean"},
-            "instructions_active": {"type": "boolean"},
-            "ready_providers": {"type": "array", "items": {"type": "string"}},
-            "providers": {"type": "array", "items": status_provider_schema}
-        },
-        "required": [
-            "ok",
-            "default",
-            "fallback",
-            "active_chain",
-            "active_profile",
-            "max_cost_usd",
-            "concurrency",
-            "dry_run",
-            "instructions_active",
-            "ready_providers",
-            "providers"
-        ]
-    });
-    let undo_schema = json!({
-        "type": "object",
-        "properties": {
-            "ok": {"type": "boolean"},
-            "dry_run": {"type": "boolean"},
-            "snapshot_id": {"type": "string"},
-            "command": {"type": "string"},
-            "timestamp": {"type": "string"},
-            "restored": {"type": "array", "items": {"type": "string"}},
-            "removed": {"type": "array", "items": {"type": "string"}}
-        },
-        "required": ["ok", "dry_run", "snapshot_id", "command", "timestamp", "restored"]
-    });
-    // Edits, fills, generates, and batches may write files; status is purely local
-    // and read-only; undo restores local files.
-    let write_annotations = json!({
-        "readOnlyHint": false,
-        "destructiveHint": true,
-        "idempotentHint": false,
-        "openWorldHint": true
-    });
-    let status_annotations = json!({
-        "readOnlyHint": true,
-        "destructiveHint": false,
-        "idempotentHint": true,
-        "openWorldHint": false
-    });
-    let undo_annotations = json!({
-        "readOnlyHint": false,
-        "destructiveHint": true,
-        "idempotentHint": false,
-        "openWorldHint": false
-    });
-    let batch_jobs_items_schema = {
-        let id = json!({"description": "Optional caller-defined job identifier echoed in the result (defaults to the 0-based job index)."});
-        let context = json!({"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include (alias: context_files)."});
-        let context_files = json!({"type": "array", "items": {"type": "string"}, "description": "Alias for context: read-only reference files, directories, or glob patterns to include."});
-        let include_ignored = json!({"type": "boolean", "default": false, "description": "Include .gitignore-ignored and hidden files when expanding context directories or globs."});
-        let system =
-            json!({"type": "string", "description": "Optional extra system prompt for this job."});
-        let no_instructions = json!({"type": "boolean", "default": false, "description": "Skip project and global config instructions for this job."});
-        let max_tokens = json!({"type": "integer", "description": "Optional per-job maximum completion tokens (overrides batch max_tokens)."});
-        let temperature = json!({"type": "number", "description": "Optional per-job sampling temperature override (overrides batch temperature)."});
-        let profile = json!({"type": "string", "description": "Optional per-job sampler profile name (overrides batch profile)."});
-        let provider = json!({"type": "string", "description": "Optional per-job provider name (or `auto`) to route this job to (overrides batch provider)."});
-        let model = json!({"type": "string", "description": "Optional per-job model ID override (overrides batch model)."});
-        let max_cost = json!({"type": "number", "description": "Optional per-job USD spend cap (must be positive and cannot exceed the batch or server ceiling)."});
-        json!({
-            "type": "object",
-            "oneOf": [
-                {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                        "op": {"type": "string", "const": "edit"},
-                        "id": id,
-                        "file": {"type": "string", "description": "File path to edit (relative to the server's working directory)."},
-                        "instruction": {"type": "string", "description": "Precise description of the change."},
-                        "lines": {"type": "string", "description": "Optional 1-based inclusive START:END range (conflicts with regex and symbol)."},
-                        "regex": {"type": "string", "description": "Optional regular expression matching the unique region to rewrite (conflicts with lines and symbol)."},
-                        "symbol": {"type": "string", "description": "Optional symbol name whose declaration block to rewrite (conflicts with lines and regex)."},
-                        "context": context,
-                        "context_files": context_files,
-                        "include_ignored": include_ignored,
-                        "system": system,
-                        "no_instructions": no_instructions,
-                        "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards for this job."},
-                        "max_tokens": max_tokens,
-                        "temperature": temperature,
-                        "profile": profile,
-                        "provider": provider,
-                        "model": model,
-                        "max_cost": max_cost
-                    },
-                    "required": ["op", "file", "instruction"]
-                },
-                {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                        "op": {"type": "string", "const": "fill"},
-                        "id": id,
-                        "file": {"type": "string", "description": "File path to fill (relative to the server's working directory)."},
-                        "marker": {"type": "string", "default": "MERCURY:FILL", "description": "Marker text to locate and replace."},
-                        "hint": {"type": "string", "description": "Optional hint for what belongs in each hole."},
-                        "context": context,
-                        "context_files": context_files,
-                        "include_ignored": include_ignored,
-                        "system": system,
-                        "no_instructions": no_instructions,
-                        "max_tokens": max_tokens,
-                        "temperature": temperature,
-                        "profile": profile,
-                        "provider": provider,
-                        "model": model,
-                        "max_cost": max_cost
-                    },
-                    "required": ["op", "file"]
-                },
-                {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                        "op": {"type": "string", "const": "gen"},
-                        "id": id,
-                        "prompt": {"type": "string", "description": "Generation prompt."},
-                        "output": {"type": "string", "description": "Optional file path to write the generated output atomically when write=true or verify is set."},
-                        "system": system,
-                        "no_instructions": no_instructions,
-                        "code": {"type": "boolean", "default": false, "description": "Return only the code from the first fenced block (conflicts with schema; alias: code_only)."},
-                        "code_only": {"type": "boolean", "default": false, "description": "Alias for code: return only the code from the first fenced block (conflicts with schema)."},
-                        "schema": {"type": ["object", "string"], "description": "Optional JSON Schema object or path to a JSON Schema file for structured JSON output (conflicts with code / code_only)."},
-                        "context": context,
-                        "context_files": context_files,
-                        "include_ignored": include_ignored,
-                        "max_tokens": max_tokens,
-                        "temperature": temperature,
-                        "profile": profile,
-                        "provider": provider,
-                        "model": model,
-                        "max_cost": max_cost
-                    },
-                    "required": ["op", "prompt"]
-                }
-            ]
-        })
-    };
-    json!([
-        {
-            "name": "mercury_edit",
-            "description": "Delegate a mechanical code edit to a fast, cheap diffusion LLM worker. \
-    Applies one instruction to each listed file in parallel. Returns unified diffs. Best for \
-    well-specified, local changes (renames, signature changes, adding fields, boilerplate, \
-    converting styles, adding docs/tests) where you already know what to do and want it done fast \
-    and cheaply. Set write=true to apply; add verify (a shell command such as `cargo check`) to \
-    roll back all files automatically if it fails (implies write=true).",
-            "annotations": write_annotations,
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "files": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "File paths, directories, or glob patterns to edit (relative to the server's working directory)."},
-                    "instruction": {"type": "string", "minLength": 1, "description": "Precise description of the change."},
-                    "lines": {"type": "string", "description": "Optional 1-based inclusive START:END range; only that region is rewritten (cheaper and safer for big files)."},
-                    "regex": {"type": "string", "description": "Optional regular expression; rewrites the lines enclosing the unique match (conflicts with lines and symbol)."},
-                    "symbol": {"type": "string", "description": "Optional symbol name (function, struct, class, etc.); rewrites its declaration block (conflicts with lines and regex)."},
-                    "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include (alias: context)."},
-                    "context": {"type": "array", "items": {"type": "string"}, "description": "Alias for context_files: read-only reference files, directories, or glob patterns to include."},
-                    "include_ignored": {"type": "boolean", "default": false, "description": "Include .gitignore-ignored and hidden files when expanding target or context_files directories or globs."},
-                    "max_tokens": {"type": "integer", "description": "Maximum completion tokens per file for the edit."},
-                    "temperature": {"type": "number", "description": "Optional sampling temperature override."},
-                    "write": {"type": "boolean", "default": false},
-                    "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."},
-                    "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
-                    "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
-                    "provider": {"type": "string", "description": "Optional provider name (or `auto`) to route this call to."},
-                    "model": {"type": "string", "description": "Optional model ID override for this call."},
-                    "max_cost": {"type": "number", "description": "Optional USD spend cap for this call (must be positive and cannot exceed the server's --max-cost / max_cost_usd ceiling)."},
-                    "system": {"type": "string", "description": "Optional extra instructions appended to the edit system prompt."},
-                    "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."},
-                    "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions."},
-                    "require_clean_git": {"type": "boolean", "default": false, "description": "Refuse to write if any target file has uncommitted or untracked git changes (CLI: --require-clean-git)."},
-                    "auto_commit": {"type": "boolean", "description": "Stage and commit only the written files after verified writes (defaults to `.mercury.toml` `auto_commit`, false; CLI: --auto-commit / --no-auto-commit)."},
-                    "commit_message": {"type": "string", "minLength": 1, "description": "Custom git commit message when auto-committing (implies auto_commit=true unless auto_commit=false; CLI: --commit-message)."},
-                    "no_undo": {"type": "boolean", "default": false, "description": "Skip saving a pre-write undo snapshot for this call (CLI: --no-undo)."},
-                    "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved targets, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running verify."}
-                },
-                "required": ["files", "instruction"]
-            },
-            "outputSchema": run_report_schema
-        },
-        {
-            "name": "mercury_fill",
-            "description": "Infill one or more marked holes across one or more files. Put lines containing MERCURY:FILL (optionally \
-    followed by a hint, e.g. `// MERCURY:FILL validate the input and return errors`) where code \
-    should go; the worker writes the code for each line concurrently using the surrounding file as context. \
-    Pass either `file` (single path) or `files` (array of paths), not both. \
-    Set write=true to apply; add verify (a shell command such as `cargo check`) to roll back \
-    all files automatically if it fails (implies write=true).",
-            "annotations": write_annotations,
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "file": {"type": "string", "minLength": 1, "description": "Single file path, directory, or glob pattern to fill (relative to the server's working directory; pass either `file` or `files`, not both)."},
-                    "files": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "File paths, directories, or glob patterns to fill in parallel (relative to the server's working directory; pass either `file` or `files`, not both)."},
-                    "hint": {"type": "string"},
-                    "marker": {"type": "string", "default": "MERCURY:FILL"},
-                    "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include (alias: context)."},
-                    "context": {"type": "array", "items": {"type": "string"}, "description": "Alias for context_files: read-only reference files, directories, or glob patterns to include."},
-                    "include_ignored": {"type": "boolean", "default": false, "description": "Include .gitignore-ignored and hidden files when expanding target or context_files directories or globs."},
-                    "max_tokens": {"type": "integer", "description": "Maximum completion tokens per hole for the fill."},
-                    "temperature": {"type": "number", "description": "Optional sampling temperature override."},
-                    "write": {"type": "boolean", "default": false},
-                    "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."},
-                    "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
-                    "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
-                    "provider": {"type": "string", "description": "Optional provider name (or `auto`) to route this call to."},
-                    "model": {"type": "string", "description": "Optional model ID override for this call."},
-                    "max_cost": {"type": "number", "description": "Optional USD spend cap for this call (must be positive and cannot exceed the server's --max-cost / max_cost_usd ceiling)."},
-                    "system": {"type": "string", "description": "Optional extra instructions appended to the fill system prompt."},
-                    "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."},
-                    "require_clean_git": {"type": "boolean", "default": false, "description": "Refuse to write if any target file has uncommitted or untracked git changes (CLI: --require-clean-git)."},
-                    "auto_commit": {"type": "boolean", "description": "Stage and commit only the written files after verified writes (defaults to `.mercury.toml` `auto_commit`, false; CLI: --auto-commit / --no-auto-commit)."},
-                    "commit_message": {"type": "string", "minLength": 1, "description": "Custom git commit message when auto-committing (implies auto_commit=true unless auto_commit=false; CLI: --commit-message)."},
-                    "no_undo": {"type": "boolean", "default": false, "description": "Skip saving a pre-write undo snapshot for this call (CLI: --no-undo)."},
-                    "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved marker lines, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running verify."}
-                },
-                "required": []
-            },
-            "outputSchema": run_report_schema
-        },
-        {
-            "name": "mercury_generate",
-            "description": "Generate text or code with a fast, cheap diffusion LLM worker \
-    (boilerplate, fixtures, test data, docstrings, first drafts). Not for hard reasoning. \
-    Pass `output` with `write=true` (or `verify`) to write atomically to disk and omit the \
-    generated body from the response; add `verify` (a shell command such as `cargo check`) to \
-    delete newly created files or restore overwritten files automatically if it fails.",
-            "annotations": write_annotations,
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "prompt": {"type": "string", "minLength": 1},
-                    "output": {"type": "string", "description": "Optional file path to write the generated output to (relative to the server's working directory)."},
-                    "system": {"type": "string"},
-                    "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."},
-                    "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include (alias: context)."},
-                    "context": {"type": "array", "items": {"type": "string"}, "description": "Alias for context_files: read-only reference files, directories, or glob patterns to include."},
-                    "include_ignored": {"type": "boolean", "default": false, "description": "Include .gitignore-ignored and hidden files when expanding context_files directories or globs."},
-                    "code_only": {"type": "boolean", "default": false, "description": "Return only the code from the first fenced block (conflicts with schema; alias: code)."},
-                    "code": {"type": "boolean", "default": false, "description": "Alias for code_only: return only the code from the first fenced block (conflicts with schema)."},
-                    "schema": {"type": ["object", "string"], "description": "Optional JSON Schema object or path to a JSON Schema file for structured JSON output (conflicts with code_only / code)."},
-                    "max_tokens": {"type": "integer", "description": "Maximum completion tokens."},
-                    "temperature": {"type": "number", "description": "Optional sampling temperature override."},
-                    "write": {"type": "boolean", "default": false, "description": "Write generated output atomically to `output` (requires `output`)."},
-                    "verify": {"type": "string", "description": "Shell command run after writing `output`; non-zero exit reverts the file. Implies write=true and requires `output`."},
-                    "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
-                    "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
-                    "provider": {"type": "string", "description": "Optional provider name (or `auto`) to route this call to."},
-                    "model": {"type": "string", "description": "Optional model ID override for this call."},
-                    "max_cost": {"type": "number", "description": "Optional USD spend cap for this call (must be positive and cannot exceed the server's --max-cost / max_cost_usd ceiling)."},
-                    "dry_run": {"type": "boolean", "default": false, "description": "Preview assembled prompt and estimated worst-case USD cost without calling a model, writing files, or running verify."}
-                },
-                "required": ["prompt"]
-            },
-            "outputSchema": gen_schema
-        },
-        {
-            "name": "mercury_batch",
-            "description": "Run many independent edit/fill/gen jobs concurrently. Each job is an \
-    object like {\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"...\"}, \
-    {\"op\":\"fill\",\"file\":\"b.rs\"} or {\"op\":\"gen\",\"prompt\":\"...\"}.",
-            "annotations": write_annotations,
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "jobs": {"type": "array", "minItems": 1, "items": batch_jobs_items_schema},
-                    "max_tokens": {"type": "integer", "description": "Optional default maximum completion tokens for jobs in this batch (overridden by a per-job max_tokens)."},
-                    "temperature": {"type": "number", "description": "Optional default sampling temperature for jobs in this batch (overridden by a per-job temperature)."},
-                    "write": {"type": "boolean", "default": false},
-                    "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every written file. Implies write=true."},
-                    "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
-                    "profile": {"type": "string", "description": "Optional default sampler profile name for jobs in this batch (overridden by a per-job profile)."},
-                    "provider": {"type": "string", "description": "Optional default provider name (or `auto`) for jobs in this batch (overridden by a per-job provider)."},
-                    "model": {"type": "string", "description": "Optional default model ID override for jobs in this batch (overridden by a per-job model)."},
-                    "max_cost": {"type": "number", "description": "Optional USD spend cap for this batch (must be positive and cannot exceed the server's --max-cost / max_cost_usd ceiling)."},
-                    "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for all jobs in this batch (CLI: --no-instructions)."},
-                    "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards for all edit jobs in this batch (CLI: --no-edit-guards)."},
-                    "fail_fast": {"type": "boolean", "default": false, "description": "Stop launching new queued jobs after the first failure or truncation (in-flight jobs finish; CLI: --fail-fast)."},
-                    "require_clean_git": {"type": "boolean", "default": false, "description": "Refuse to write if any target file in this batch has uncommitted or untracked git changes (CLI: --require-clean-git)."},
-                    "auto_commit": {"type": "boolean", "description": "Stage and commit only the written files in this batch after verified writes (defaults to `.mercury.toml` `auto_commit`, false; CLI: --auto-commit / --no-auto-commit)."},
-                    "commit_message": {"type": "string", "minLength": 1, "description": "Custom git commit message when auto-committing this batch (implies auto_commit=true unless auto_commit=false; CLI: --commit-message)."},
-                    "no_undo": {"type": "boolean", "default": false, "description": "Skip saving a pre-write undo snapshot for this batch (CLI: --no-undo)."},
-                    "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved targets, assembled prompts, and estimated worst-case USD cost for all jobs without calling a model, writing files, or running verify."}
-                },
-                "required": ["jobs"]
-            },
-            "outputSchema": batch_schema
-        },
-        {
-            "name": "mercury_status",
-            "description": "Inspect configured providers, readiness, sampler profiles, token pricing, active routing defaults, spend ceiling, and instruction status offline with all secrets redacted.",
-            "annotations": status_annotations,
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {},
-                "required": []
-            },
-            "outputSchema": status_schema
-        },
-        {
-            "name": "mercury_undo",
-            "description": "Restore files modified or remove files created by the most recent unconsumed mercury write run \
-    (edit, fill, batch, or gen --output) in this workspace from the local undo snapshot. Fails safely if any \
-    file changed on disk since mercury wrote it unless force=true. Set dry_run=true to preview \
-    restored/removed paths and validate drift without modifying disk or consuming the snapshot.",
-            "annotations": undo_annotations,
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "force": {"type": "boolean", "default": false, "description": "Overwrite files even if they changed on disk after mercury wrote them (CLI: --force)."},
-                    "dry_run": {"type": "boolean", "default": false, "description": "Validate drift and preview restored paths without modifying files or consuming the snapshot (CLI: --dry-run)."}
-                },
-                "required": []
-            },
-            "outputSchema": undo_schema
         }
-    ])
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -977,6 +430,8 @@ struct EditArgs {
     no_undo: bool,
     #[serde(default)]
     dry_run: bool,
+    #[serde(default)]
+    diff: DiffDetail,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1010,6 +465,8 @@ struct FillArgs {
     no_undo: bool,
     #[serde(default)]
     dry_run: bool,
+    #[serde(default)]
+    diff: DiffDetail,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1060,6 +517,8 @@ struct BatchArgs {
     no_undo: bool,
     #[serde(default)]
     dry_run: bool,
+    #[serde(default)]
+    diff: DiffDetail,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1104,6 +563,7 @@ impl ToolArgs for EditArgs {
         "commit_message",
         "no_undo",
         "dry_run",
+        "diff",
     ];
     const ALIAS_PAIRS: &'static [(&'static str, &'static str)] = &[("context_files", "context")];
     const HAS_VERIFY: bool = true;
@@ -1118,6 +578,7 @@ impl ToolArgs for FillArgs {
         "context_files",
         "context",
         "dry_run",
+        "diff",
         "include_ignored",
         "system",
         "no_instructions",
@@ -1160,6 +621,7 @@ impl ToolArgs for BatchArgs {
         "commit_message",
         "no_undo",
         "dry_run",
+        "diff",
     ];
     const HAS_VERIFY: bool = true;
 }
@@ -1560,6 +1022,7 @@ struct FileToolExec<'a> {
     commit_message: Option<String>,
     no_undo: bool,
     dry_run: bool,
+    diff: DiffDetail,
 }
 
 fn validate_commit_message(msg: Option<&str>) -> std::result::Result<(), McpError> {
@@ -1639,7 +1102,8 @@ async fn run_file_tool(
         llm_permits.cloned(),
     )
     .await;
-    let value = serde_json::to_value(&report).map_err(|e| McpError::ToolExecution(e.into()))?;
+    let mut value = serde_json::to_value(&report).map_err(|e| McpError::ToolExecution(e.into()))?;
+    exec.diff.apply(&mut value);
     Ok((value, report.ok))
 }
 
@@ -1695,6 +1159,7 @@ async fn call_tool(
                 commit_message: parsed.commit_message,
                 no_undo: parsed.no_undo,
                 dry_run: parsed.dry_run,
+                diff: parsed.diff,
             };
             let task = FileTask::Edit {
                 instruction: parsed.instruction,
@@ -1767,6 +1232,7 @@ async fn call_tool(
                 commit_message: parsed.commit_message,
                 no_undo: parsed.no_undo,
                 dry_run: parsed.dry_run,
+                diff: parsed.diff,
             };
             let task = FileTask::Fill {
                 marker: parsed.marker,
@@ -2031,9 +1497,11 @@ async fn call_tool(
                 llm_permits.cloned(),
             )
             .await;
-            report
+            let (mut value, ok) = report
                 .to_json_envelope(dry_run)
-                .map_err(McpError::ToolExecution)
+                .map_err(McpError::ToolExecution)?;
+            parsed.diff.apply(&mut value);
+            Ok((value, ok))
         }
         "mercury_status" => {
             let _parsed: StatusArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
@@ -2167,7 +1635,7 @@ async fn handle_with_resolver_and_locks(
                 Ok((value, ok)) => response(
                     id,
                     json!({
-                        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default() }],
+                        "content": [{ "type": "text", "text": value.to_string() }],
                         "structuredContent": value,
                         "isError": !ok
                     }),
@@ -3017,13 +2485,24 @@ mod tests {
         if T::HAS_VERIFY {
             accepted_keys.extend(VerifyOptions::KEYS.iter().copied());
         }
+        // Older names still parse, but only one name per argument is advertised.
+        for &(primary, alias) in T::ALIAS_PAIRS {
+            accepted_keys.remove(primary);
+            assert!(
+                accepted_keys.contains(alias),
+                "alias `{alias}` not accepted"
+            );
+        }
+        if tool_name == "mercury_fill" {
+            accepted_keys.remove("file");
+        }
         assert_eq!(
             accepted_keys, schema_keys,
             "tool `{tool_name}` accepted keys and inputSchema properties drifted"
         );
         for &key in &struct_keys {
             assert!(
-                accepted_keys.contains(key) && T::is_allowed_key(key),
+                T::is_allowed_key(key),
                 "tool `{tool_name}` field `{key}` missing from accepted keys"
             );
         }
@@ -3036,15 +2515,17 @@ mod tests {
                 schema_keys.contains(alias),
                 "tool `{tool_name}` alias `{alias}` missing from inputSchema.properties"
             );
-            assert_eq!(
-                props[primary]["type"], props[alias]["type"],
-                "tool `{tool_name}` alias `{alias}` type mismatch with `{primary}`"
-            );
         }
 
         // Every serialized field's JSON type matches its inputSchema property type.
         for (key, val) in &serialized {
-            let prop_schema = &props[key];
+            let advertised = T::ALIAS_PAIRS
+                .iter()
+                .find(|(primary, _)| primary == key)
+                .map_or(key.as_str(), |(_, alias)| alias);
+            let Some(prop_schema) = props.get(advertised) else {
+                continue;
+            };
             let actual_type = json_value_type(val);
             assert!(
                 schema_allows_type(prop_schema, actual_type),
@@ -3085,8 +2566,9 @@ mod tests {
             panic!("tool `{tool_name}` failed to parse required-only args: {e:#}")
         });
 
-        // Omitting any required field fails parse_args.
-        for &req in &required {
+        // Omitting any required field fails parse_args. `mercury_fill` also takes
+        // the older `file`, so it checks for a missing target after parsing.
+        for &req in required.iter().filter(|_| tool_name != "mercury_fill") {
             let mut missing = minimal.clone();
             missing.remove(req);
             assert!(
@@ -3162,6 +2644,7 @@ mod tests {
                 commit_message: Some("custom commit".into()),
                 no_undo: true,
                 dry_run: true,
+                diff: DiffDetail::Stat,
             },
         );
 
@@ -3184,6 +2667,7 @@ mod tests {
                 commit_message: Some("custom fill".into()),
                 no_undo: true,
                 dry_run: true,
+                diff: DiffDetail::Stat,
             },
         );
 
@@ -3238,6 +2722,7 @@ mod tests {
                 commit_message: Some("custom batch".into()),
                 no_undo: true,
                 dry_run: true,
+                diff: DiffDetail::Stat,
             },
         );
 
@@ -3252,61 +2737,33 @@ mod tests {
 
         assert_tool_contract(tools, "mercury_status", &StatusArgs {});
 
-        // Verify mercury_batch jobs.items oneOf variants stay in sync with batch.rs allowlists.
+        // The flat job schema covers exactly the keys batch.rs accepts.
         let batch_tool = tools
             .iter()
             .find(|t| t["name"] == "mercury_batch")
             .expect("mercury_batch in tool_list()");
         let items = &batch_tool["inputSchema"]["properties"]["jobs"]["items"];
-        assert_eq!(items["type"], "object");
-        let variants = items["oneOf"]
-            .as_array()
-            .expect("mercury_batch jobs.items must declare oneOf");
-        assert_eq!(variants.len(), 3, "expected edit, fill, gen variants");
-
-        let expected: [(&str, &[&str], &[&str]); 3] = [
-            ("edit", batch::EDIT_JOB_KEYS, &["op", "file", "instruction"]),
-            ("fill", batch::FILL_JOB_KEYS, &["op", "file"]),
-            ("gen", batch::GEN_JOB_KEYS, &["op", "prompt"]),
-        ];
-        for (op, op_keys, req_keys) in expected {
-            let variant = variants
-                .iter()
-                .find(|v| v["properties"]["op"]["const"] == op)
-                .unwrap_or_else(|| panic!("missing mercury_batch jobs oneOf variant for `{op}`"));
-            assert_eq!(variant["type"], "object");
-            assert_eq!(variant["additionalProperties"], false);
-            assert_eq!(variant["properties"]["op"]["type"], "string");
-            let schema_keys: std::collections::BTreeSet<&str> = variant["properties"]
-                .as_object()
-                .expect("variant.properties must be an object")
-                .keys()
-                .map(String::as_str)
-                .collect();
-            let parser_keys: std::collections::BTreeSet<&str> = op_keys
-                .iter()
-                .chain(ExecOverrides::KEYS.iter())
-                .copied()
-                .collect();
-            assert_eq!(
-                schema_keys, parser_keys,
-                "mercury_batch `{op}` oneOf schema keys drifted from batch.rs parser allowlist"
-            );
-            let required: Vec<&str> = variant["required"]
-                .as_array()
-                .expect("variant.required must be an array")
-                .iter()
-                .map(|v| v.as_str().expect("required entries must be strings"))
-                .collect();
-            assert_eq!(
-                required, req_keys,
-                "mercury_batch `{op}` required fields mismatch"
-            );
-        }
+        assert_eq!(items["additionalProperties"], false);
+        assert_eq!(items["required"], json!(["op"]));
+        let advertised: std::collections::BTreeSet<&str> = items["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let accepted: std::collections::BTreeSet<&str> = batch::EDIT_JOB_KEYS
+            .iter()
+            .chain(batch::FILL_JOB_KEYS)
+            .chain(batch::GEN_JOB_KEYS)
+            .chain(ExecOverrides::KEYS)
+            .copied()
+            .filter(|k| !["context_files", "code_only"].contains(k))
+            .collect();
+        assert_eq!(advertised, accepted);
     }
 
     #[test]
-    fn mcp_tool_schemas_avoid_top_level_one_of_and_document_dry_run_preview() {
+    fn mcp_tool_schemas_avoid_top_level_one_of_and_empty_targets() {
         let tools_val = tool_list();
         let tools = tools_val.as_array().unwrap();
         for tool in tools {
@@ -3338,10 +2795,6 @@ mod tests {
 
         let fill_tool = tool_by_name("mercury_fill");
         assert_eq!(
-            fill_tool["inputSchema"]["properties"]["file"]["minLength"],
-            1
-        );
-        assert_eq!(
             fill_tool["inputSchema"]["properties"]["files"]["minItems"],
             1
         );
@@ -3369,23 +2822,6 @@ mod tests {
             fill_dry_run_desc.contains("resolved marker lines")
                 && fill_dry_run_desc.contains("assembled prompts"),
             "unexpected mercury_fill dry_run description: {fill_dry_run_desc}"
-        );
-
-        let dry_run_props = &fill_tool["outputSchema"]["properties"]["files"]["items"]
-            ["properties"]["dry_run"]["properties"];
-        let line_desc = dry_run_props["line"]["description"]
-            .as_str()
-            .expect("dry_run_preview_schema.line missing description");
-        assert!(
-            line_desc.contains("1-based") && line_desc.contains("single-marker"),
-            "unexpected dry_run_preview_schema.line description: {line_desc}"
-        );
-        let lines_desc = dry_run_props["lines"]["description"]
-            .as_str()
-            .expect("dry_run_preview_schema.lines missing description");
-        assert!(
-            lines_desc.contains("START:END") && lines_desc.contains("comma-separated"),
-            "unexpected dry_run_preview_schema.lines description: {lines_desc}"
         );
     }
 
