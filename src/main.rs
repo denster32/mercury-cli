@@ -167,6 +167,7 @@ enum Command {
         /// Enforce structured JSON output matching a JSON Schema (file path or inline JSON object).
         #[arg(long, value_name = "SCHEMA_OR_FILE", conflicts_with_all = ["code", "stream"])]
         schema: Option<String>,
+        /// Maximum completion tokens.
         #[arg(long)]
         max_tokens: Option<u32>,
         /// Print text as it arrives (SSE). Not combinable with --code, --schema, --json, --output, or --dry-run.
@@ -275,6 +276,9 @@ enum Command {
         /// Bypass post-merge edit safety guards (placeholder markers, truncation, dropped imports).
         #[arg(long)]
         no_edit_guards: bool,
+        /// Have the model return only the changed lines instead of the whole file. Cheaper and faster on long files; automatic above roughly 110 KB.
+        #[arg(long, conflicts_with_all = ["lines", "regex", "symbol"])]
+        patch: bool,
         #[command(flatten)]
         apply: ApplyArgs,
     },
@@ -315,6 +319,7 @@ enum Command {
         /// Skip project and global config instructions for this call.
         #[arg(long)]
         no_instructions: bool,
+        /// Maximum completion tokens per hole.
         #[arg(long)]
         max_tokens: Option<u32>,
         /// Poll files, directories, or globs for saves containing the fill marker and run fills automatically (incompatible with --confirm).
@@ -553,6 +558,9 @@ struct ApplyArgs {
         value_parser = clap::value_parser!(u32).range(0..=ops::MAX_VERIFY_RETRIES as i64)
     )]
     verify_retries: u32,
+    /// When --verify fails, revert only the files that make it fail and keep the rest (exit 4). Re-runs the command up to 12 times to find them.
+    #[arg(long)]
+    keep_passing: bool,
     /// Refuse to write if any target file has uncommitted or untracked git changes.
     #[arg(long)]
     require_clean_git: bool,
@@ -598,6 +606,7 @@ impl ApplyArgs {
             verify: self.verify,
             verify_timeout: Some(self.timeout.verify_timeout),
             verify_retries: self.verify_retries,
+            keep_passing: self.keep_passing,
         }
     }
 }
@@ -636,6 +645,96 @@ async fn read_stdin(shutdown: &ops::ShutdownRx) -> Result<String> {
             Ok(s)
         }
     }
+}
+
+/// How long `gen PROMPT` waits for the first byte on a socket stdin.
+const SOCKET_STDIN_GRACE: Duration = Duration::from_secs(1);
+/// How long `gen PROMPT` waits on a silent pipe before saying what it waits for.
+const PIPE_STDIN_NOTICE: Duration = Duration::from_secs(3);
+
+/// Agent hosts built on Node (Claude Code among them) hand child processes an
+/// open socket as stdin and never write to it. Shell pipelines use a pipe.
+#[cfg(unix)]
+fn stdin_is_socket() -> bool {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::FileTypeExt;
+    std::io::stdin()
+        .as_fd()
+        .try_clone_to_owned()
+        .and_then(|fd| std::fs::File::from(fd).metadata())
+        .is_ok_and(|m| m.file_type().is_socket())
+}
+
+#[cfg(not(unix))]
+fn stdin_is_socket() -> bool {
+    false
+}
+
+/// Read stdin that is only *appended* to a prompt given another way. An open
+/// but silent socket is skipped after a short grace; a silent pipe is still
+/// read to the end, with a note saying why nothing is happening.
+async fn read_extra_stdin(shutdown: &ops::ShutdownRx, quiet: bool) -> Result<String> {
+    use std::io::Read;
+    if std::io::stdin().is_terminal() {
+        return Ok(String::new());
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<std::io::Result<Vec<u8>>>();
+    // A detached thread, not `tokio::io::stdin()`: a read that never returns
+    // must not keep the runtime from shutting down.
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin().lock();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let msg = match stdin.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => Ok(buf[..n].to_vec()),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => Err(e),
+            };
+            let stop = msg.is_err();
+            if tx.send(msg).is_err() || stop {
+                return;
+            }
+        }
+    });
+    let socket = stdin_is_socket();
+    let wait = if socket {
+        SOCKET_STDIN_GRACE
+    } else {
+        PIPE_STDIN_NOTICE
+    };
+    let silence = tokio::time::sleep(wait);
+    tokio::pin!(silence);
+    let mut waiting = true;
+    let mut signal = Some(shutdown.clone());
+    let mut data = Vec::new();
+    loop {
+        tokio::select! {
+            biased;
+            sig = ops::wait_for_shutdown(&mut signal) => {
+                bail!("interrupted by {}", ops::signal_label(sig));
+            }
+            chunk = rx.recv() => match chunk {
+                Some(chunk) => {
+                    waiting = false;
+                    data.extend_from_slice(&chunk?);
+                }
+                None => break,
+            },
+            () = &mut silence, if waiting => {
+                waiting = false;
+                if socket {
+                    break;
+                }
+                if !quiet {
+                    eprintln!(
+                        "mercury: waiting for piped stdin to append to the prompt (redirect from /dev/null if there is none)"
+                    );
+                }
+            }
+        }
+    }
+    String::from_utf8(data).context("stdin is not valid UTF-8")
 }
 
 struct Ctx {
@@ -836,7 +935,13 @@ fn format_verify_retry_suffix(v: &VerifyReport) -> String {
 fn write_verify_status(verify: Option<&VerifyReport>, quiet: bool, stderr: &mut impl Write) {
     if let Some(v) = verify {
         let retry_suffix = format_verify_retry_suffix(v);
-        if v.passed {
+        if let Some(k) = v.kept_passing.as_ref().filter(|_| v.passed) {
+            let _ = writeln!(
+                stderr,
+                "mercury: verify FAILED with every edit applied ({}); kept {} file(s), reverted {} ({} extra check run(s)){retry_suffix}:\n{}",
+                v.command, k.kept, k.reverted, k.verify_runs, k.failure_tail
+            );
+        } else if v.passed {
             if !quiet {
                 let _ = writeln!(
                     stderr,
@@ -2023,31 +2128,23 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                         &mut std::io::stderr(),
                     ));
                 }
-                if !std::io::stdin().is_terminal() {
-                    let stdin = read_stdin(&ctx.shutdown).await?;
-                    if stdin.trim().is_empty() {
-                        file_prompt
-                    } else {
-                        format!("{file_prompt}\n\n{stdin}")
-                    }
-                } else {
+                let stdin = read_extra_stdin(&ctx.shutdown, ctx.g.quiet).await?;
+                if stdin.trim().is_empty() {
                     file_prompt
+                } else {
+                    format!("{file_prompt}\n\n{stdin}")
                 }
             } else {
                 match prompt.as_deref() {
                     None | Some("-") => read_stdin(&ctx.shutdown).await?,
                     Some(p) => {
-                        if !std::io::stdin().is_terminal() {
-                            let stdin = read_stdin(&ctx.shutdown).await?;
-                            if stdin.trim().is_empty() {
-                                p.to_string()
-                            } else if p.trim().is_empty() {
-                                stdin
-                            } else {
-                                format!("{p}\n\n{stdin}")
-                            }
-                        } else {
+                        let stdin = read_extra_stdin(&ctx.shutdown, ctx.g.quiet).await?;
+                        if stdin.trim().is_empty() {
                             p.to_string()
+                        } else if p.trim().is_empty() {
+                            stdin
+                        } else {
+                            format!("{p}\n\n{stdin}")
                         }
                     }
                 }
@@ -2371,6 +2468,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             no_instructions,
             max_tokens,
             no_edit_guards,
+            patch,
             apply,
         } => {
             ops::validate_walk_filters(&exclude, ignore_file.as_deref())?;
@@ -2414,7 +2512,12 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     ));
                 }
             };
-            tasks::validate_edit_selectors(lines.as_deref(), regex.as_deref(), symbol.as_deref())?;
+            tasks::validate_edit_selectors(
+                lines.as_deref(),
+                regex.as_deref(),
+                symbol.as_deref(),
+                patch,
+            )?;
             let task = FileTask::Edit {
                 instruction,
                 lines: lines.clone(),
@@ -2423,6 +2526,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 system,
                 no_instructions,
                 skip_safety_guards: no_edit_guards,
+                patch,
             };
             let walk_opts = ops::ContextOptions {
                 include_ignored,
@@ -5086,6 +5190,13 @@ fn check_usage(
         {
             "--verify-retries requires --verify"
         }
+        Command::Edit { apply, .. }
+        | Command::Fill { apply, .. }
+        | Command::Batch { apply, .. }
+            if apply.keep_passing && apply.verify.is_none() =>
+        {
+            "--keep-passing requires --verify"
+        }
         Command::Batch { file, .. }
             if file.as_ref().is_none_or(|p| p.as_os_str() == "-") && stdin_is_terminal =>
         {
@@ -5359,6 +5470,7 @@ mod tests {
             confirm: false,
             verify: None,
             verify_retries: 0,
+            keep_passing: false,
             require_clean_git: false,
             auto_commit: false,
             no_auto_commit: false,
@@ -5622,6 +5734,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            patch: false,
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
@@ -5737,6 +5850,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            patch: false,
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
@@ -5778,6 +5892,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            patch: false,
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
@@ -5862,6 +5977,7 @@ mod tests {
             retries_used: None,
             stop_reason: None,
             repair_errors: Vec::new(),
+            kept_passing: None,
         }
     }
 
@@ -6844,6 +6960,7 @@ mod tests {
                 no_instructions: false,
                 max_tokens: None,
                 no_edit_guards: false,
+                patch: false,
                 apply: dummy_apply(),
             };
             for is_tty in [true, false] {
@@ -7165,6 +7282,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            patch: false,
             apply: confirm_apply.clone(),
         };
         let fill_cmd = Command::Fill {
@@ -7247,6 +7365,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            patch: false,
             apply: confirm_apply.clone(),
         };
         for tty in [false, true] {
@@ -7285,6 +7404,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            patch: false,
             apply: confirm_apply.clone(),
         };
         let fill_stdin_target = Command::Fill {
@@ -7525,11 +7645,13 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            patch: false,
             apply: ApplyArgs {
                 write,
                 confirm: false,
                 verify: verify.map(str::to_string),
                 verify_retries: 0,
+                keep_passing: false,
                 require_clean_git: false,
                 auto_commit: false,
                 no_auto_commit: false,
@@ -7564,6 +7686,7 @@ mod tests {
                 confirm: false,
                 verify: verify.map(str::to_string),
                 verify_retries: 0,
+                keep_passing: false,
                 require_clean_git: false,
                 auto_commit: false,
                 no_auto_commit: false,
@@ -7960,6 +8083,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            patch: false,
             apply: confirm_apply,
         };
         assert_eq!(
@@ -7992,6 +8116,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            patch: false,
             apply: dummy_apply(),
         };
         assert_eq!(

@@ -18,9 +18,12 @@ pub mod init_wizard;
 pub mod keys;
 pub mod logs;
 pub mod mcp;
+mod mcp_schema;
 pub mod mcp_setup;
 pub mod ops;
+mod patch;
 pub mod provider;
+pub mod salvage;
 pub mod tasks;
 #[cfg(test)]
 pub(crate) mod test_support;
