@@ -19,6 +19,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{watch, Semaphore};
 
 use crate::provider::{Client, Message, RequestEstimate, Usage};
+use crate::salvage;
 use crate::tasks::{self, EditRequest, FillRequest, GenRequest, Meta};
 use crate::UsageError;
 
@@ -176,6 +177,8 @@ pub enum FileTask {
         no_instructions: bool,
         #[serde(default)]
         skip_safety_guards: bool,
+        /// See [`EditRequest::patch`].
+        patch: bool,
     },
     Fill {
         #[serde(default)]
@@ -237,12 +240,43 @@ pub struct VerifyOptions {
     pub verify: Option<String>,
     #[serde(default)]
     pub verify_timeout: Option<u64>,
-    #[serde(skip)]
+    #[serde(default)]
     pub verify_retries: u32,
+    #[serde(default)]
+    pub keep_passing: bool,
 }
 
 impl VerifyOptions {
-    pub const KEYS: &'static [&'static str] = &["write", "verify", "verify_timeout"];
+    pub const KEYS: &'static [&'static str] = &[
+        "write",
+        "verify",
+        "verify_timeout",
+        "verify_retries",
+        "keep_passing",
+    ];
+
+    /// Reject combinations the CLI refuses at parse time.
+    pub fn validate(&self) -> Result<()> {
+        if self.verify_retries > MAX_VERIFY_RETRIES {
+            return Err(crate::UsageError::new(format!(
+                "`verify_retries` must be between 0 and {MAX_VERIFY_RETRIES}"
+            ))
+            .into());
+        }
+        if self.verify.is_none() {
+            for (set, name) in [
+                (self.verify_retries > 0, "verify_retries"),
+                (self.keep_passing, "keep_passing"),
+            ] {
+                if set {
+                    return Err(
+                        crate::UsageError::new(format!("`{name}` requires `verify`")).into(),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 
     pub fn effective_write(&self) -> bool {
         self.write || self.verify.is_some()
@@ -292,6 +326,8 @@ pub struct RunOptions {
     pub verify: Option<String>,
     pub verify_timeout: Duration,
     pub verify_retries: u32,
+    /// When `verify` fails, revert only the files that make it fail.
+    pub keep_passing: bool,
     pub concurrency: usize,
     pub context: Vec<(String, String)>,
     pub instructions: Option<String>,
@@ -307,6 +343,32 @@ pub struct RunOptions {
     pub undo: bool,
     pub undo_command: Option<String>,
     pub shutdown: Option<ShutdownRx>,
+    /// Taken after the model has answered, for writing and checking only.
+    pub commit_gate: Option<CommitGate>,
+}
+
+/// Orders the write phase of concurrent runs in one process (`mercury mcp`).
+#[derive(Debug, Clone)]
+pub struct CommitGate {
+    pub lock: Arc<tokio::sync::RwLock<()>>,
+    /// Nobody else may write while this run writes and verifies.
+    pub exclusive: bool,
+}
+
+enum GateGuard {
+    Exclusive(#[allow(dead_code)] tokio::sync::OwnedRwLockWriteGuard<()>),
+    Shared(#[allow(dead_code)] tokio::sync::OwnedRwLockReadGuard<()>),
+}
+
+impl CommitGate {
+    async fn enter(&self) -> GateGuard {
+        let lock = Arc::clone(&self.lock);
+        if self.exclusive {
+            GateGuard::Exclusive(lock.write_owned().await)
+        } else {
+            GateGuard::Shared(lock.read_owned().await)
+        }
+    }
 }
 
 impl RunOptions {
@@ -330,6 +392,7 @@ impl RunOptions {
                 out.verify_timeout = Duration::from_secs(timeout);
             }
             out.verify_retries = v.verify_retries;
+            out.keep_passing = v.keep_passing;
         }
         out
     }
@@ -448,6 +511,19 @@ pub struct VerifyReport {
     pub stop_reason: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub repair_errors: Vec<RepairError>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kept_passing: Option<KeptPassing>,
+}
+
+/// What `--keep-passing` saved from a failed `--verify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KeptPassing {
+    pub kept: usize,
+    pub reverted: usize,
+    /// Extra runs of the verify command it took to find out.
+    pub verify_runs: u32,
+    /// Last lines of the run that failed with every edit applied.
+    pub failure_tail: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -543,6 +619,7 @@ fn build_file_request_with_overrides<'a>(
             system,
             no_instructions,
             skip_safety_guards,
+            patch,
         } => {
             let range = tasks::resolve_edit_range_for_path(
                 Some(&job.path),
@@ -565,6 +642,7 @@ fn build_file_request_with_overrides<'a>(
                 temperature,
                 max_tokens,
                 skip_safety_guards: *skip_safety_guards || opts.skip_safety_guards,
+                patch: *patch,
             }))
         }
         FileTask::Fill {
@@ -1267,6 +1345,7 @@ pub async fn run_verify_with_shutdown(
             retries_used: None,
             stop_reason: None,
             repair_errors: Vec::new(),
+            kept_passing: None,
         };
     }
     #[cfg(windows)]
@@ -1306,6 +1385,7 @@ pub async fn run_verify_with_shutdown(
                 retries_used: None,
                 stop_reason: None,
                 repair_errors: Vec::new(),
+                kept_passing: None,
             }
         }
         Ok(child) => child,
@@ -1372,6 +1452,7 @@ pub async fn run_verify_with_shutdown(
                 retries_used: None,
                 stop_reason: None,
                 repair_errors: Vec::new(),
+                kept_passing: None,
             }
         }
         WaitOutcome::Shutdown(sig) => {
@@ -1388,6 +1469,7 @@ pub async fn run_verify_with_shutdown(
                 retries_used: None,
                 stop_reason: None,
                 repair_errors: Vec::new(),
+                kept_passing: None,
             }
         }
         WaitOutcome::Finished(Err(e)) => {
@@ -1403,6 +1485,7 @@ pub async fn run_verify_with_shutdown(
                 retries_used: None,
                 stop_reason: None,
                 repair_errors: Vec::new(),
+                kept_passing: None,
             }
         }
         WaitOutcome::Finished(Ok(status)) => {
@@ -1420,6 +1503,7 @@ pub async fn run_verify_with_shutdown(
                 retries_used: None,
                 stop_reason: None,
                 repair_errors: Vec::new(),
+                kept_passing: None,
             }
         }
     }
@@ -1636,22 +1720,6 @@ async fn commit_staged_writes(
     .await
 }
 
-/// Write only the selected staged file changes atomically, run post-write
-/// verification if enabled and at least one file was written, roll back every
-/// written file on verification failure, and update each `FileReport`.
-pub async fn commit_selected_writes(
-    entries: &mut [(&Path, &mut FileReport)],
-    selected: &[bool],
-    opts: &RunOptions,
-) -> PostWriteOutcome {
-    let mut commit_opts = opts.clone();
-    commit_opts.write = true;
-    commit_staged_writes_with(entries, &commit_opts, Some(selected), |path, content| {
-        Box::pin(write_atomic(path, content))
-    })
-    .await
-}
-
 async fn save_undo_snapshot_entries(
     command: &str,
     snapshot_entries: Vec<crate::undo::UndoFileEntry>,
@@ -1806,9 +1874,10 @@ fn build_repair_instruction(task: &FileTask, verify: &VerifyReport) -> String {
             verify.command
         )
     } else {
+        let fence = tasks::fence_around([tail]);
         format!(
             "The previous edit failed verification command `{}` ({status}).\n\n\
-             Verification output:\n```\n{tail}\n```\n\n\
+             Verification output:\n{fence}\n{tail}\n{fence}\n\n\
              {original_goal}\n\n\
              Fix the error above so the verification command passes while preserving the original goal and untouched code.",
             verify.command
@@ -1915,8 +1984,15 @@ where
     if !opts.write || opts.dry_run {
         return PostWriteOutcome::default();
     }
+    let _gate = match &opts.commit_gate {
+        Some(gate) => Some(gate.enter().await),
+        None => None,
+    };
+    for t in targets.iter_mut() {
+        refuse_stale_write(t.path, t.report).await;
+    }
 
-    if opts.verify_retries == 0 || opts.verify.is_none() {
+    if (opts.verify_retries == 0 && !opts.keep_passing) || opts.verify.is_none() {
         let mut entries: Vec<(&Path, &mut FileReport)> = targets
             .iter_mut()
             .map(|t| (t.path, &mut *t.report))
@@ -2023,13 +2099,24 @@ where
         }
 
         retries_used += 1;
+        // Re-prompt only the files the output names. Asking for all of them
+        // again costs a full rewrite each and risks breaking good ones.
+        let repairing: Vec<usize> = {
+            let paths: Vec<&Path> = touched.iter().map(|&i| targets[i].path).collect();
+            let blamed = salvage::blamed_files(&verify_report.output_tail, &paths);
+            if blamed.is_empty() {
+                touched.clone()
+            } else {
+                blamed.into_iter().map(|b| touched[b]).collect()
+            }
+        };
         let repair_results: Vec<Result<tasks::EditOutcome>> =
-            run_unordered_in_order(0..touched.len(), opts.concurrency, |pos| {
-                let idx = touched[pos];
+            run_unordered_in_order(0..repairing.len(), opts.concurrency, |pos| {
+                let idx = repairing[pos];
                 let target = &targets[idx];
                 let instruction = build_repair_instruction(target.task, &verify_report);
                 let candidate = target.report.new_content.as_deref().unwrap_or_default();
-                let (scope, system, no_instructions, task_skip_guards) = match target.task {
+                let (scope, system, no_instructions, task_skip_guards, patch) = match target.task {
                     FileTask::Edit {
                         lines,
                         regex,
@@ -2037,18 +2124,20 @@ where
                         system,
                         no_instructions,
                         skip_safety_guards,
+                        patch,
                         ..
                     } => (
                         Some((lines.as_deref(), regex.as_deref(), symbol.as_deref())),
                         system.as_deref(),
                         *no_instructions,
                         *skip_safety_guards,
+                        *patch,
                     ),
                     FileTask::Fill {
                         system,
                         no_instructions,
                         ..
-                    } => (None, system.as_deref(), *no_instructions, false),
+                    } => (None, system.as_deref(), *no_instructions, false, false),
                 };
                 let instructions = (!no_instructions)
                     .then_some(target.opts.instructions.as_deref())
@@ -2080,6 +2169,7 @@ where
                         temperature: target.temperature,
                         max_tokens: target.max_tokens,
                         skip_safety_guards: task_skip_guards || target.opts.skip_safety_guards,
+                        patch,
                     };
                     let _permit = sem.acquire().await.expect("semaphore open");
                     if let Some(sig) = shutdown_signal(shutdown.as_ref()) {
@@ -2090,10 +2180,10 @@ where
             })
             .await;
 
-        let mut repaired: Vec<(usize, String)> = Vec::with_capacity(touched.len());
+        let mut repaired: Vec<(usize, String)> = Vec::with_capacity(repairing.len());
         let mut any_repair_failed = false;
         let mut any_budget_error = false;
-        for (&idx, res) in touched.iter().zip(repair_results) {
+        for (&idx, res) in repairing.iter().zip(repair_results) {
             match res {
                 Ok(outcome) => {
                     if let Some(usage) = total_usage.as_deref_mut() {
@@ -2257,8 +2347,21 @@ where
             stop_reason = Some("retries_exhausted".to_string());
         }
     }
-    verify_report.retries_used = Some(retries_used);
-    verify_report.stop_reason = stop_reason;
+    if !verify_report.passed
+        && opts.keep_passing
+        && shutdown_signal(opts.shutdown.as_ref()).is_none()
+    {
+        if let Some(kept) =
+            keep_passing_edits(targets, &touched, opts, cmd, &verify_report.output_tail).await
+        {
+            verify_report = kept;
+            stop_reason = Some("kept_passing".to_string());
+        }
+    }
+    if opts.verify_retries > 0 {
+        verify_report.retries_used = Some(retries_used);
+        verify_report.stop_reason = stop_reason;
+    }
     verify_report.repair_errors = repair_errors;
 
     let undo_saved = if !verify_report.passed {
@@ -2307,6 +2410,151 @@ where
         commit_error,
         undo_saved,
     }
+}
+
+/// The edit was made from `report.original()`. If the file has changed since,
+/// writing would throw somebody's work away, so mark the report failed instead.
+async fn refuse_stale_write(path: &Path, report: &mut FileReport) {
+    if !report.ok || !report.changed {
+        return;
+    }
+    let Some(original) = report.original() else {
+        return;
+    };
+    let same = match tokio::fs::read(path).await {
+        Ok(now) => now == original.as_bytes(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    };
+    if !same {
+        report.ok = false;
+        report.error = Some(format!(
+            "{}: changed on disk while the model was working; left as it is, run again",
+            report.path
+        ));
+        report.error_info = Some(crate::ErrorInfo::new("file_changed", true));
+    }
+}
+
+/// After a failed verify, revert only the edits that make it fail. Returns the
+/// passing report for what is left on disk, or `None` when nothing can be kept
+/// (the caller then rolls every file back).
+async fn keep_passing_edits(
+    targets: &mut [RepairTarget<'_>],
+    touched: &[usize],
+    opts: &RunOptions,
+    cmd: &str,
+    failure_tail: &str,
+) -> Option<VerifyReport> {
+    struct Edit {
+        path: PathBuf,
+        original: String,
+        edited: String,
+    }
+    let edits: Arc<Vec<Edit>> = Arc::new(
+        touched
+            .iter()
+            .map(|&i| {
+                let t = &targets[i];
+                Edit {
+                    path: t.path.to_path_buf(),
+                    original: t.report.original().unwrap_or_default().to_string(),
+                    edited: t.report.new_content.clone().unwrap_or_default(),
+                }
+            })
+            .collect(),
+    );
+    let on_disk = Arc::new(std::sync::Mutex::new(vec![true; edits.len()]));
+    let (cmd, timeout, shutdown) = (cmd.to_string(), opts.verify_timeout, opts.shutdown.clone());
+    let concurrency = opts.concurrency;
+    let mut trial = {
+        let edits = Arc::clone(&edits);
+        move |want: Vec<bool>| -> BoxFuture<'static, Option<salvage::Trial<VerifyReport>>> {
+            let (edits, on_disk) = (Arc::clone(&edits), Arc::clone(&on_disk));
+            let (cmd, shutdown) = (cmd.clone(), shutdown.clone());
+            Box::pin(async move {
+                let have = on_disk.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let writes: Vec<(&Path, &str)> = (0..edits.len())
+                    .filter(|&i| have[i] != want[i])
+                    .map(|i| {
+                        let e = &edits[i];
+                        let content = if want[i] { &e.edited } else { &e.original };
+                        (e.path.as_path(), content.as_str())
+                    })
+                    .collect();
+                let results = write_atomic_many(&writes, concurrency).await;
+                if results.iter().any(Result::is_err) {
+                    return None;
+                }
+                *on_disk.lock().unwrap_or_else(|e| e.into_inner()) = want;
+                let report = run_verify_with_shutdown(&cmd, timeout, shutdown.clone()).await;
+                if shutdown_signal(shutdown.as_ref()).is_some() {
+                    return None;
+                }
+                Some(salvage::Trial {
+                    passed: report.passed,
+                    output: report.output_tail.clone(),
+                    report,
+                })
+            })
+        }
+    };
+    let paths: Vec<&Path> = edits.iter().map(|e| e.path.as_path()).collect();
+    let found = salvage::find_passing_subset(
+        &paths,
+        failure_tail,
+        salvage::MAX_KEEP_PASSING_RUNS,
+        &mut trial,
+    )
+    .await?;
+    // A bisection can end on a failed trial; put the winning set back.
+    let writes: Vec<(&Path, &str)> = edits
+        .iter()
+        .zip(&found.keep)
+        .map(|(e, &keep)| {
+            let content = if keep { &e.edited } else { &e.original };
+            (e.path.as_path(), content.as_str())
+        })
+        .collect();
+    let stale = {
+        let mut stale = Vec::new();
+        for &(path, content) in &writes {
+            if !matches!(tokio::fs::read(path).await, Ok(b) if b == content.as_bytes()) {
+                stale.push((path, content));
+            }
+        }
+        stale
+    };
+    if write_atomic_many(&stale, concurrency)
+        .await
+        .iter()
+        .any(Result::is_err)
+    {
+        return None;
+    }
+    let mut reverted = 0;
+    for (&i, &keep) in touched.iter().zip(&found.keep) {
+        if keep {
+            continue;
+        }
+        reverted += 1;
+        let report = &mut *targets[i].report;
+        report.written = false;
+        report.reverted = true;
+        report.ok = false;
+        report.error = Some(format!(
+            "{}: reverted, `{}` fails with this edit",
+            report.path, found.report.command
+        ));
+        report.error_info = Some(crate::ErrorInfo::new("verify_failed", false));
+    }
+    let mut passing = found.report;
+    passing.kept_passing = Some(KeptPassing {
+        kept: edits.len() - reverted,
+        reverted,
+        verify_runs: found.runs,
+        failure_tail: failure_tail.to_string(),
+    });
+    Some(passing)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -2464,7 +2712,7 @@ pub async fn run_in_memory_job(
 /// Run every job concurrently, then (if asked) write all changes, verify once,
 /// and roll every write back on verification failure.
 pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> RunReport {
-    run_jobs_with_normalized(client, jobs, opts, None, None).await
+    run_jobs_with_normalized(client, jobs, opts, None, None, None::<fn(ProgressEvent)>).await
 }
 
 /// Like [`run_jobs`], invoking `on_progress` as each file job completes.
@@ -2489,13 +2737,17 @@ where
     .await
 }
 
-pub(crate) async fn run_jobs_with_normalized(
+pub(crate) async fn run_jobs_with_normalized<P>(
     client: &Client,
     jobs: &[FileJob],
     opts: &RunOptions,
     normalized_paths: Option<&[PathBuf]>,
     permits: Option<Arc<Semaphore>>,
-) -> RunReport {
+    on_progress: Option<P>,
+) -> RunReport
+where
+    P: FnMut(ProgressEvent),
+{
     run_jobs_with_normalized_and_writer(
         client,
         jobs,
@@ -2503,7 +2755,7 @@ pub(crate) async fn run_jobs_with_normalized(
         normalized_paths,
         permits,
         |path, content| Box::pin(write_atomic(path, content)),
-        None::<fn(ProgressEvent)>,
+        on_progress,
     )
     .await
 }
@@ -4132,7 +4384,7 @@ impl PathExpansionCollector for TargetCollector<'_> {
         }
         if self.expanded_files >= self.max_expanded_files {
             bail!(
-                "target expansion exceeds maximum of {} files; narrow the directory or glob pattern",
+                "target expansion exceeds maximum of {} files; narrow the directory or glob pattern, or name the files yourself (an unquoted shell glob does)",
                 self.max_expanded_files
             );
         }
@@ -4939,6 +5191,7 @@ mod tests {
                     system: None,
                     no_instructions: false,
                     skip_safety_guards: false,
+                    patch: false,
                 },
             },
             FileJob {
@@ -4951,6 +5204,7 @@ mod tests {
                     system: None,
                     no_instructions: false,
                     skip_safety_guards: false,
+                    patch: false,
                 },
             },
         ];
@@ -5095,6 +5349,7 @@ mod tests {
                     system: None,
                     no_instructions: false,
                     skip_safety_guards: false,
+                    patch: false,
                 },
             });
         }
@@ -5135,6 +5390,7 @@ mod tests {
                     system: None,
                     no_instructions: false,
                     skip_safety_guards: false,
+                    patch: false,
                 },
             });
         }
@@ -5233,6 +5489,7 @@ mod tests {
                     system: None,
                     no_instructions: false,
                     skip_safety_guards: false,
+                    patch: false,
                 },
             });
         }
@@ -5278,6 +5535,7 @@ mod tests {
                         system: None,
                         no_instructions: false,
                         skip_safety_guards: false,
+                        patch: false,
                     },
                 });
             }
@@ -5340,6 +5598,7 @@ mod tests {
                 system: None,
                 no_instructions: false,
                 skip_safety_guards: false,
+                patch: false,
             },
         };
         let opts = RunOptions {
@@ -6100,6 +6359,7 @@ mod tests {
                 system: Some("custom system".into()),
                 no_instructions: false,
                 skip_safety_guards: false,
+                patch: false,
             },
         };
         match build_file_request(&job, original, &base_opts).unwrap() {
@@ -6129,6 +6389,7 @@ mod tests {
                 system: None,
                 no_instructions: true,
                 skip_safety_guards: true,
+                patch: false,
             },
         };
         match build_file_request(&job_suppressed, original, &base_opts).unwrap() {
@@ -6224,6 +6485,7 @@ mod tests {
                 system: None,
                 no_instructions: false,
                 skip_safety_guards: false,
+                patch: false,
             },
         };
         assert!(build_file_request(&bad_lines, original, &opts).is_err());
@@ -6239,6 +6501,7 @@ mod tests {
                 system: None,
                 no_instructions: false,
                 skip_safety_guards: false,
+                patch: false,
             },
         };
         assert!(build_file_request(&conflicting, original, &opts).is_err());
@@ -6496,6 +6759,7 @@ mod order_tests {
             verify: Some("cargo check".into()),
             verify_timeout: None,
             verify_retries: 0,
+            keep_passing: false,
         };
         assert!(verify_default_timeout.effective_write());
         let merged = base.with_overrides(&overrides, Some(&verify_default_timeout));
@@ -6515,6 +6779,7 @@ mod order_tests {
             verify: Some("cargo test".into()),
             verify_timeout: Some(45),
             verify_retries: 2,
+            keep_passing: true,
         };
         let merged_timeout =
             base.with_overrides(&ExecOverrides::default(), Some(&verify_custom_timeout));
@@ -6711,100 +6976,6 @@ mod order_tests {
     }
 
     #[tokio::test]
-    async fn commit_selected_writes_writes_only_approved_and_rolls_back_on_verify_failure() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = dir.path().join("a.rs");
-        let b = dir.path().join("b.rs");
-        let c = dir.path().join("c.rs");
-        std::fs::write(&a, "orig-a\n").unwrap();
-        std::fs::write(&b, "orig-b\n").unwrap();
-        std::fs::write(&c, "orig-c\n").unwrap();
-
-        let make = |p: &Path, orig: &str, new: &str| FileReport {
-            path: p.display().to_string(),
-            ok: true,
-            changed: true,
-            written: false,
-            reverted: false,
-            diff: String::new(),
-            error: None,
-            error_info: None,
-            meta: None,
-            dry_run: None,
-            new_content: Some(new.to_string()),
-            original: Some(orig.to_string()),
-        };
-
-        // 1. Declining all files skips --verify and leaves disk untouched.
-        let mut ra = make(&a, "orig-a\n", "new-a\n");
-        let mut rb = make(&b, "orig-b\n", "new-b\n");
-        let mut entries = vec![(a.as_path(), &mut ra), (b.as_path(), &mut rb)];
-        let opts_fail_verify = RunOptions {
-            concurrency: 2,
-            verify: Some("exit 1".into()),
-            verify_timeout: Duration::from_secs(10),
-            ..Default::default()
-        };
-        let verify = commit_selected_writes(&mut entries, &[false, false], &opts_fail_verify)
-            .await
-            .verify;
-        assert!(verify.is_none(), "verify must not run when nothing written");
-        assert!(!ra.written && !ra.reverted);
-        assert!(!rb.written && !rb.reverted);
-        assert_eq!(std::fs::read_to_string(&a).unwrap(), "orig-a\n");
-        assert_eq!(std::fs::read_to_string(&b).unwrap(), "orig-b\n");
-
-        // 2. Approving a and c (skipping b) without verify writes only a and c.
-        let mut ra = make(&a, "orig-a\n", "new-a\n");
-        let mut rb = make(&b, "orig-b\n", "new-b\n");
-        let mut rc = make(&c, "orig-c\n", "new-c\n");
-        let mut entries = vec![
-            (a.as_path(), &mut ra),
-            (b.as_path(), &mut rb),
-            (c.as_path(), &mut rc),
-        ];
-        let opts_no_verify = RunOptions {
-            concurrency: 2,
-            ..Default::default()
-        };
-        assert!(
-            commit_selected_writes(&mut entries, &[true, false, true], &opts_no_verify)
-                .await
-                .verify
-                .is_none()
-        );
-        assert!(ra.written && !rb.written && rc.written);
-        assert_eq!(std::fs::read_to_string(&a).unwrap(), "new-a\n");
-        assert_eq!(std::fs::read_to_string(&b).unwrap(), "orig-b\n");
-        assert_eq!(std::fs::read_to_string(&c).unwrap(), "new-c\n");
-
-        // Reset disk for rollback test.
-        std::fs::write(&a, "orig-a\n").unwrap();
-        std::fs::write(&c, "orig-c\n").unwrap();
-
-        // 3. Approving a and c with failing verify rolls back only a and c.
-        let mut ra = make(&a, "orig-a\n", "new-a\n");
-        let mut rb = make(&b, "orig-b\n", "new-b\n");
-        let mut rc = make(&c, "orig-c\n", "new-c\n");
-        let mut entries = vec![
-            (a.as_path(), &mut ra),
-            (b.as_path(), &mut rb),
-            (c.as_path(), &mut rc),
-        ];
-        let verify = commit_selected_writes(&mut entries, &[true, false, true], &opts_fail_verify)
-            .await
-            .verify
-            .expect("verify report");
-        assert!(!verify.passed);
-        assert!(!ra.written && ra.reverted);
-        assert!(!rb.written && !rb.reverted);
-        assert!(!rc.written && rc.reverted);
-        assert_eq!(std::fs::read_to_string(&a).unwrap(), "orig-a\n");
-        assert_eq!(std::fs::read_to_string(&b).unwrap(), "orig-b\n");
-        assert_eq!(std::fs::read_to_string(&c).unwrap(), "orig-c\n");
-    }
-
-    #[tokio::test]
     async fn run_jobs_check_duplicates_rejects_duplicate_target_without_write() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("dup.rs");
@@ -6836,6 +7007,7 @@ mod order_tests {
                 system: None,
                 no_instructions: false,
                 skip_safety_guards: false,
+                patch: false,
             },
         };
         let opts = RunOptions {
@@ -7333,6 +7505,7 @@ fn demo() {
                     system: None,
                     no_instructions: false,
                     skip_safety_guards: false,
+                    patch: false,
                 },
             },
             FileJob {
@@ -7579,6 +7752,7 @@ fn demo() {
             retries_used: None,
             stop_reason: None,
             repair_errors: Vec::new(),
+            kept_passing: None,
         };
         let base_val = serde_json::to_value(&base).unwrap();
         assert!(base_val.get("retries_used").is_none());
@@ -7647,6 +7821,7 @@ fn demo() {
                     system: None,
                     no_instructions: false,
                     skip_safety_guards: false,
+                    patch: false,
                 },
             },
             FileJob {
@@ -7659,6 +7834,7 @@ fn demo() {
                     system: None,
                     no_instructions: false,
                     skip_safety_guards: false,
+                    patch: false,
                 },
             },
         ];
@@ -7824,6 +8000,7 @@ fn demo() {
                     system: None,
                     no_instructions: false,
                     skip_safety_guards: false,
+                    patch: false,
                 },
             }],
             &RunOptions {
@@ -7880,6 +8057,7 @@ fn demo() {
                     system: None,
                     no_instructions: false,
                     skip_safety_guards: false,
+                    patch: false,
                 },
             }],
             &RunOptions {

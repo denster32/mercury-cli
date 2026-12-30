@@ -26,13 +26,17 @@ cargo audit
 
 | File | Responsibility |
 |---|---|
+| `src/main.rs` | CLI surface and exit codes |
 | `src/config.rs` | presets, config files, provider selection |
 | `src/provider.rs` | OpenAI-compatible client, retries, fallback, spend ledger |
 | `src/tasks.rs` | prompts and output handling for gen / edit / fill |
-| `src/ops.rs` | concurrent file jobs, atomic writes, verify + rollback |
+| `src/patch.rs` | search and replace blocks for `edit --patch` |
+| `src/ops.rs` | concurrent file jobs, atomic writes, verify and rollback |
+| `src/salvage.rs` | finding the files that pass for `--keep-passing` |
+| `src/undo.rs` | snapshots for `mercury undo` |
 | `src/batch.rs` | JSONL batch jobs |
-| `src/mcp.rs` | MCP stdio server |
-| `src/main.rs` | CLI surface and exit codes |
+| `src/mcp.rs`, `src/mcp_schema.rs` | MCP stdio server and its tool descriptions |
+| `tests/cli.rs` | runs the real binary against a stub server |
 
 ## Invariants worth protecting
 
@@ -43,7 +47,7 @@ cargo audit
 
 ## Automated contributors
 
-Bots and coding agents should read [AGENTS.md](AGENTS.md) first. It lists what is in and out of scope and the current roadmap.
+Bots and coding agents should read [AGENTS.md](AGENTS.md) first. It lists what is in and out of scope.
 
 ## Releases
 
