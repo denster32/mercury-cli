@@ -96,7 +96,7 @@ pub(crate) fn fence_around<'a>(bodies: impl IntoIterator<Item = &'a str>) -> Str
 }
 
 /// Whether the text a model writes for this file may itself contain fences.
-fn may_contain_fences(path: &Path, original: &str) -> bool {
+pub(crate) fn may_contain_fences(path: &Path, original: &str) -> bool {
     let markdown = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         matches!(
             e.to_ascii_lowercase().as_str(),
@@ -1469,6 +1469,30 @@ pub(crate) fn prepare_gen_with_context(
         ..Default::default()
     };
     (messages, opts)
+}
+
+/// [`generate_with_context`] for an answer that becomes a file: cut-off and
+/// empty answers are errors, and the text ends in a newline.
+pub(crate) async fn generate_file_with_context(
+    client: &Client,
+    req: &GenRequest,
+    context: &[(&str, &str)],
+) -> Result<EditOutcome> {
+    let res = generate_with_context(client, req, context).await?;
+    if res.truncated {
+        return Err(TaskError::truncated(crate::OUTPUT_TRUNCATED_MSG, res.meta).into());
+    }
+    if res.output.trim().is_empty() {
+        return Err(TaskError::new("model returned empty output", res.meta).into());
+    }
+    let mut new_content = res.output;
+    if !new_content.ends_with('\n') {
+        new_content.push('\n');
+    }
+    Ok(EditOutcome {
+        new_content,
+        meta: res.meta,
+    })
 }
 
 pub async fn generate(client: &Client, req: &GenRequest) -> Result<GenResult> {

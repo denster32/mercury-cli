@@ -46,8 +46,10 @@ Batch lines look like this:
 ```jsonl
 {"op": "edit", "file": "src/a.rs", "instruction": "rename Foo to Bar", "symbol": "Foo"}
 {"op": "fill", "file": "src/b.rs", "hint": "implement Display"}
-{"op": "gen", "prompt": "a regex for semver", "code": true}
+{"op": "gen", "file": "tests/c.rs", "prompt": "unit tests for parse_header", "context": ["src/c.rs"]}
 ```
+
+A `gen` job writes a new file without the text passing through you. Leave `file` out to get the text back.
 
 Also useful:
 

@@ -190,6 +190,19 @@ pub enum FileTask {
         #[serde(default)]
         no_instructions: bool,
     },
+    /// Write a whole file from a prompt. The file does not have to exist.
+    Gen {
+        prompt: String,
+        /// Keep only the first code block of the answer.
+        #[serde(default)]
+        code: bool,
+        #[serde(skip)]
+        schema: Option<tasks::CompiledSchema>,
+        #[serde(default)]
+        system: Option<String>,
+        #[serde(default)]
+        no_instructions: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -200,6 +213,8 @@ pub struct FileJob {
 
 /// Default timeout in seconds for `--verify` / MCP `verify` commands.
 pub const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 600;
+/// Completion cap for a generated file, unless the caller sets one.
+const MAX_NEW_FILE_TOKENS: u32 = 8_192;
 /// Hard upper bound for CLI `--verify-retries`.
 pub const MAX_VERIFY_RETRIES: u32 = 5;
 
@@ -444,6 +459,29 @@ impl DryRunPreview {
     }
 }
 
+/// The content a file has, or should have. `None` means there is no file.
+type OnDisk<'a> = Option<&'a str>;
+
+/// Bring one file to a known state.
+async fn put_on_disk(path: &Path, content: OnDisk<'_>) -> Result<()> {
+    match content {
+        Some(text) => write_atomic(path, text).await,
+        None => match tokio::fs::remove_file(path).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("removing {}", path.display()))
+            }
+            _ => Ok(()),
+        },
+    }
+}
+
+async fn put_all_on_disk(items: &[(&Path, OnDisk<'_>)], concurrency: usize) -> Vec<Result<()>> {
+    run_unordered_in_order(0..items.len(), concurrency, |i| {
+        put_on_disk(items[i].0, items[i].1)
+    })
+    .await
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FileReport {
     pub path: String,
@@ -452,6 +490,9 @@ pub struct FileReport {
     pub written: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reverted: bool,
+    /// The file did not exist before this run.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub created: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub diff: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -479,6 +520,12 @@ impl FileReport {
 
     pub(crate) fn original(&self) -> Option<&str> {
         self.original.as_deref()
+    }
+
+    /// What a rollback puts back, if this run knows what was there.
+    fn before(&self) -> Option<OnDisk<'_>> {
+        let original = self.original.as_deref()?;
+        Some((!self.created).then_some(original))
     }
 }
 
@@ -579,6 +626,7 @@ fn failed_with_meta(
         changed: false,
         written: false,
         reverted: false,
+        created: false,
         diff: String::new(),
         error: Some(err.to_string()),
         error_info: info,
@@ -592,6 +640,7 @@ fn failed_with_meta(
 enum FileRequest<'a> {
     Edit(EditRequest<'a>),
     Fill(FillRequest<'a>),
+    Gen(Box<GenRequest>),
 }
 
 #[cfg(test)]
@@ -666,6 +715,26 @@ fn build_file_request_with_overrides<'a>(
                 max_tokens,
             }))
         }
+        FileTask::Gen {
+            prompt,
+            code,
+            schema,
+            system,
+            no_instructions,
+        } => Ok(FileRequest::Gen(Box::new(GenRequest {
+            prompt: prompt.clone(),
+            system: system.clone(),
+            instructions: (!*no_instructions)
+                .then(|| opts.instructions.clone())
+                .flatten(),
+            context: Vec::new(),
+            history: Vec::new(),
+            // A fence or an introduction has no place in a source file.
+            code_only: schema.is_none() && (*code || !tasks::may_contain_fences(&job.path, "")),
+            schema: schema.clone(),
+            max_tokens: max_tokens.or(Some(MAX_NEW_FILE_TOKENS)),
+            temperature,
+        }))),
     }
 }
 
@@ -729,6 +798,7 @@ fn dry_run_one(
                 messages,
             })
         }
+        FileRequest::Gen(req) => DryRunPreview::for_gen_with_context(client, req, context),
     }
 }
 
@@ -764,8 +834,16 @@ pub(crate) async fn run_one_with_context(
     max_tokens: Option<u32>,
     permits: &Arc<Semaphore>,
 ) -> FileReport {
+    let mut created = false;
     let original = match tokio::fs::read_to_string(&job.path).await {
         Ok(s) => s,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && matches!(job.task, FileTask::Gen { .. }) =>
+        {
+            created = true;
+            String::new()
+        }
         Err(e) => {
             return failed(
                 &job.path,
@@ -774,7 +852,7 @@ pub(crate) async fn run_one_with_context(
             )
         }
     };
-    run_one_with_content_and_context(
+    let mut report = run_one_with_content_and_context(
         client,
         job,
         original,
@@ -784,7 +862,9 @@ pub(crate) async fn run_one_with_context(
         max_tokens,
         permits,
     )
-    .await
+    .await;
+    report.created = created && report.changed;
+    report
 }
 
 async fn run_one_with_content(
@@ -866,6 +946,12 @@ async fn run_one_with_content_and_context(
         )
         .await
         .map(|o| (o.new_content, o.meta)),
+        FileRequest::Gen(req) => {
+            let _permit = permits.acquire().await.expect("semaphore open");
+            tasks::generate_file_with_context(client, &req, context)
+                .await
+                .map(|o| (o.new_content, o.meta))
+        }
     };
     match result {
         Err(e) => failed_with_meta(
@@ -888,6 +974,7 @@ async fn run_one_with_content_and_context(
                 changed,
                 written: false,
                 reverted: false,
+                created: false,
                 error: None,
                 error_info: None,
                 meta: Some(meta),
@@ -1674,7 +1761,7 @@ struct VerifyRollbackOutcome {
 /// restores on `report.revert_errors`, and return the outcome.
 async fn verify_and_rollback(
     opts: &RunOptions,
-    written: &[(&Path, &str)],
+    written: &[(&Path, OnDisk<'_>)],
 ) -> Option<VerifyRollbackOutcome> {
     if !opts.write || written.is_empty() {
         return None;
@@ -1685,7 +1772,7 @@ async fn verify_and_rollback(
     let mut reverted = HashSet::new();
     let mut failed = HashMap::new();
     if !report.passed {
-        let results = write_atomic_many(written, opts.concurrency).await;
+        let results = put_all_on_disk(written, opts.concurrency).await;
         for ((path, _), res) in written.iter().zip(results) {
             match res {
                 Ok(()) => {
@@ -1775,7 +1862,7 @@ async fn save_undo_snapshot_if_enabled(
         if !report.written {
             continue;
         }
-        let Some(original) = report.original() else {
+        let Some(before) = report.before() else {
             continue;
         };
         let canonical = normalize_target_path(path);
@@ -1785,7 +1872,7 @@ async fn save_undo_snapshot_if_enabled(
         let new_content = report.new_content.as_deref().unwrap_or_default();
         snapshot_entries.push(crate::undo::UndoFileEntry {
             path: canonical,
-            original: Some(original.to_string()),
+            original: before.map(str::to_string),
             post_write_hash: crate::undo::content_hash(new_content.as_bytes()),
         });
     }
@@ -1860,6 +1947,7 @@ fn build_repair_instruction(task: &FileTask, verify: &VerifyReport) -> String {
                 None => "Original task: fill in the missing code hole.".to_string(),
             }
         }
+        FileTask::Gen { prompt, .. } => format!("The file was written for this request:\n{prompt}"),
     };
     let status = match verify.exit_code {
         Some(code) => format!("exit code {code}"),
@@ -2138,6 +2226,11 @@ where
                         no_instructions,
                         ..
                     } => (None, system.as_deref(), *no_instructions, false, false),
+                    FileTask::Gen {
+                        system,
+                        no_instructions,
+                        ..
+                    } => (None, system.as_deref(), *no_instructions, true, false),
                 };
                 let instructions = (!no_instructions)
                     .then_some(target.opts.instructions.as_deref())
@@ -2258,6 +2351,7 @@ where
                             changed: true,
                             written: false,
                             reverted: false,
+                            created: false,
                             diff,
                             error: None,
                             error_info: None,
@@ -2365,14 +2459,11 @@ where
     verify_report.repair_errors = repair_errors;
 
     let undo_saved = if !verify_report.passed {
-        let rollback_items: Vec<(&Path, &str)> = touched
+        let rollback_items: Vec<(&Path, OnDisk<'_>)> = touched
             .iter()
-            .filter_map(|&idx| {
-                let orig = targets[idx].report.original()?;
-                Some((targets[idx].path, orig))
-            })
+            .filter_map(|&idx| Some((targets[idx].path, targets[idx].report.before()?)))
             .collect();
-        let results = write_atomic_many(&rollback_items, opts.concurrency).await;
+        let results = put_all_on_disk(&rollback_items, opts.concurrency).await;
         for (&idx, res) in touched.iter().zip(results) {
             match res {
                 Ok(()) => {
@@ -2418,12 +2509,12 @@ async fn refuse_stale_write(path: &Path, report: &mut FileReport) {
     if !report.ok || !report.changed {
         return;
     }
-    let Some(original) = report.original() else {
+    let Some(before) = report.before() else {
         return;
     };
     let same = match tokio::fs::read(path).await {
-        Ok(now) => now == original.as_bytes(),
-        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        Ok(now) => before.is_some_and(|text| now == text.as_bytes()),
+        Err(e) => before.is_none() || e.kind() != std::io::ErrorKind::NotFound,
     };
     if !same {
         report.ok = false;
@@ -2447,8 +2538,17 @@ async fn keep_passing_edits(
 ) -> Option<VerifyReport> {
     struct Edit {
         path: PathBuf,
-        original: String,
+        original: Option<String>,
         edited: String,
+    }
+    impl Edit {
+        fn state(&self, edited: bool) -> OnDisk<'_> {
+            if edited {
+                Some(&self.edited)
+            } else {
+                self.original.as_deref()
+            }
+        }
     }
     let edits: Arc<Vec<Edit>> = Arc::new(
         touched
@@ -2457,7 +2557,7 @@ async fn keep_passing_edits(
                 let t = &targets[i];
                 Edit {
                     path: t.path.to_path_buf(),
-                    original: t.report.original().unwrap_or_default().to_string(),
+                    original: t.report.before().flatten().map(str::to_string),
                     edited: t.report.new_content.clone().unwrap_or_default(),
                 }
             })
@@ -2473,15 +2573,11 @@ async fn keep_passing_edits(
             let (cmd, shutdown) = (cmd.clone(), shutdown.clone());
             Box::pin(async move {
                 let have = on_disk.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let writes: Vec<(&Path, &str)> = (0..edits.len())
+                let writes: Vec<(&Path, OnDisk<'_>)> = (0..edits.len())
                     .filter(|&i| have[i] != want[i])
-                    .map(|i| {
-                        let e = &edits[i];
-                        let content = if want[i] { &e.edited } else { &e.original };
-                        (e.path.as_path(), content.as_str())
-                    })
+                    .map(|i| (edits[i].path.as_path(), edits[i].state(want[i])))
                     .collect();
-                let results = write_atomic_many(&writes, concurrency).await;
+                let results = put_all_on_disk(&writes, concurrency).await;
                 if results.iter().any(Result::is_err) {
                     return None;
                 }
@@ -2507,24 +2603,22 @@ async fn keep_passing_edits(
     )
     .await?;
     // A bisection can end on a failed trial; put the winning set back.
-    let writes: Vec<(&Path, &str)> = edits
+    let writes: Vec<(&Path, OnDisk<'_>)> = edits
         .iter()
         .zip(&found.keep)
-        .map(|(e, &keep)| {
-            let content = if keep { &e.edited } else { &e.original };
-            (e.path.as_path(), content.as_str())
-        })
+        .map(|(e, &keep)| (e.path.as_path(), e.state(keep)))
         .collect();
     let stale = {
         let mut stale = Vec::new();
         for &(path, content) in &writes {
-            if !matches!(tokio::fs::read(path).await, Ok(b) if b == content.as_bytes()) {
+            let now = tokio::fs::read(path).await.ok();
+            if now.as_deref() != content.map(str::as_bytes) {
                 stale.push((path, content));
             }
         }
         stale
     };
-    if write_atomic_many(&stale, concurrency)
+    if put_all_on_disk(&stale, concurrency)
         .await
         .iter()
         .any(Result::is_err)
@@ -2614,15 +2708,15 @@ where
 
     let verify_outcome = {
         let mut seen_paths: HashSet<&Path> = HashSet::new();
-        let written: Vec<(&Path, &str)> = entries
+        let written: Vec<(&Path, OnDisk<'_>)> = entries
             .iter()
             .filter_map(|(path, report)| {
                 if !report.written {
                     return None;
                 }
-                let orig = report.original()?;
+                let before = report.before()?;
                 if seen_paths.insert(*path) {
-                    Some((*path, orig))
+                    Some((*path, before))
                 } else {
                     None
                 }
@@ -4896,9 +4990,11 @@ mod tests {
             verify_timeout: Duration::from_secs(10),
             ..Default::default()
         };
-        assert!(verify_and_rollback(&no_write, &[(p.as_path(), "orig")])
-            .await
-            .is_none());
+        assert!(
+            verify_and_rollback(&no_write, &[(p.as_path(), Some("orig"))])
+                .await
+                .is_none()
+        );
 
         let no_verify = RunOptions {
             write: true,
@@ -4906,9 +5002,11 @@ mod tests {
             verify_timeout: Duration::from_secs(10),
             ..Default::default()
         };
-        assert!(verify_and_rollback(&no_verify, &[(p.as_path(), "orig")])
-            .await
-            .is_none());
+        assert!(
+            verify_and_rollback(&no_verify, &[(p.as_path(), Some("orig"))])
+                .await
+                .is_none()
+        );
 
         let with_verify = RunOptions {
             write: true,
@@ -4932,7 +5030,7 @@ mod tests {
             ..Default::default()
         };
 
-        let outcome = verify_and_rollback(&opts, &[(p.as_path(), "original")])
+        let outcome = verify_and_rollback(&opts, &[(p.as_path(), Some("original"))])
             .await
             .expect("verify should run");
         assert!(outcome.report.passed);
@@ -4963,10 +5061,12 @@ mod tests {
             ..Default::default()
         };
 
-        let outcome =
-            verify_and_rollback(&opts, &[(a.as_path(), "orig-a"), (b.as_path(), "orig-b")])
-                .await
-                .expect("verify should run");
+        let outcome = verify_and_rollback(
+            &opts,
+            &[(a.as_path(), Some("orig-a")), (b.as_path(), Some("orig-b"))],
+        )
+        .await
+        .expect("verify should run");
         assert!(!outcome.report.passed);
         assert_eq!(outcome.report.exit_code, Some(2));
         assert!(outcome.report.revert_errors.is_empty());
@@ -4996,8 +5096,8 @@ mod tests {
         let outcome = verify_and_rollback(
             &opts,
             &[
-                (missing.as_path(), "orig-bad"),
-                (good.as_path(), "orig-good"),
+                (missing.as_path(), Some("orig-bad")),
+                (good.as_path(), Some("orig-good")),
             ],
         )
         .await
@@ -5044,6 +5144,7 @@ mod tests {
                 changed,
                 written: false,
                 reverted: false,
+                created: false,
                 diff: String::new(),
                 error: None,
                 error_info: None,
@@ -6375,7 +6476,7 @@ mod tests {
                 assert_eq!(req.max_tokens, Some(256));
                 assert!(!req.skip_safety_guards);
             }
-            FileRequest::Fill(_) => panic!("expected EditRequest"),
+            _ => panic!("expected EditRequest"),
         }
 
         // `no_instructions: true` suppresses `opts.instructions`, and job-level `skip_safety_guards` wins.
@@ -6398,7 +6499,7 @@ mod tests {
                 assert!(req.skip_safety_guards);
                 assert!(req.range.is_none());
             }
-            FileRequest::Fill(_) => panic!("expected EditRequest"),
+            _ => panic!("expected EditRequest"),
         }
 
         // `opts.skip_safety_guards: true` also enables guard bypass when job-level is false.
@@ -6408,7 +6509,7 @@ mod tests {
         };
         match build_file_request(&job, original, &opts_skip).unwrap() {
             FileRequest::Edit(req) => assert!(req.skip_safety_guards),
-            FileRequest::Fill(_) => panic!("expected EditRequest"),
+            _ => panic!("expected EditRequest"),
         }
     }
 
@@ -6445,7 +6546,7 @@ mod tests {
                 assert_eq!(req.temperature, Some(0.4));
                 assert_eq!(req.max_tokens, Some(128));
             }
-            FileRequest::Edit(_) => panic!("expected FillRequest"),
+            _ => panic!("expected FillRequest"),
         }
 
         // Custom marker preserved + `no_instructions: true` suppresses `opts.instructions`.
@@ -6465,7 +6566,7 @@ mod tests {
                 assert_eq!(req.instructions, None);
                 assert_eq!(req.system, None);
             }
-            FileRequest::Edit(_) => panic!("expected FillRequest"),
+            _ => panic!("expected FillRequest"),
         }
     }
 
@@ -7640,6 +7741,7 @@ fn demo() {
             changed: true,
             written: false,
             reverted: false,
+            created: false,
             diff: String::new(),
             meta: None,
             error: None,
@@ -7847,6 +7949,7 @@ fn demo() {
                     changed: true,
                     written: false,
                     reverted: false,
+                    created: false,
                     diff: String::new(),
                     error: None,
                     error_info: None,
@@ -7861,6 +7964,7 @@ fn demo() {
                     changed: true,
                     written: false,
                     reverted: false,
+                    created: false,
                     diff: String::new(),
                     error: None,
                     error_info: None,

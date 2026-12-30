@@ -69,7 +69,7 @@ One JSON object per line. `op` is `edit`, `fill` or `gen`. `id` is optional and 
 {"id": "c", "op": "edit", "file": "src/long.rs", "instruction": "rename retries to max_retries", "patch": true}
 {"id": "d", "op": "fill", "file": "src/d.rs", "hint": "implement Display"}
 {"id": "e", "op": "gen", "prompt": "a regex for semver", "code": true, "model": "deepseek"}
-{"id": "f", "op": "gen", "prompt": "3 test users", "schema": "users.schema.json"}
+{"id": "f", "op": "gen", "file": "tests/users.json", "prompt": "3 test users", "schema": "users.schema.json"}
 ```
 
 | Field | Jobs | Meaning |
@@ -80,9 +80,12 @@ One JSON object per line. `op` is `edit`, `fill` or `gen`. `id` is optional and 
 | `file` | fill | Required. |
 | `hint`, `marker` | fill | As the flags. |
 | `prompt` | gen | Required. |
+| `file` | gen | Write the answer to this file instead of returning it. |
 | `code`, `schema` | gen | As the flags. `schema` takes a path or an object. |
 | `context`, `include_ignored`, `system`, `no_instructions` | all | As the flags. |
 | `provider`, `model`, `profile`, `temperature`, `max_tokens`, `max_cost` | all | Override the batch for this job. |
+
+A `gen` job with a `file` creates that file, or replaces it, under the same rules as an edit: a diff until `--write` or `--verify`, removed again when the check fails, and undone by `mercury undo`. New files report `created: true`. In anything but Markdown, only the code of the answer is kept.
 
 Two jobs that change the same file are refused, since one would undo the other. `--fail-fast` starts no new jobs after the first failure. `--failed-out PATH` saves the lines that failed, were skipped or were reverted, ready for `mercury batch PATH`; the file is empty when everything worked. Results are one JSON object per line, or a single object with `--json`.
 
@@ -259,7 +262,7 @@ A mistake in the arguments (an unknown field, two selectors at once, an empty `j
 
 With `_meta.progressToken` on the request, `mercury_edit`, `mercury_fill` and `mercury_batch` send a `notifications/progress` for each finished file or job. A `notifications/cancelled` stops the call: no further model requests, nothing written, and a running `verify` is killed and rolled back.
 
-Results carry the same report twice, as `structuredContent` and as compact JSON text for clients that only read text. On big runs, pass `diff: "stat"` to get line counts instead of whole diffs and let `verify` do the checking.
+Results carry the same report twice, as `structuredContent` and as compact JSON text for clients that only read text. A new file is reported by its line count. On big runs, pass `diff: "stat"` to get line counts instead of whole diffs and let `verify` do the checking.
 
 #### Shared parameters
 
