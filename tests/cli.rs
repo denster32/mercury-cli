@@ -591,6 +591,68 @@ finally:
     assert_eq!(user_prompt(&stub.last()), "say hi");
 }
 
+/// A Markdown file whose code samples use plain ``` fences, which look exactly
+/// like the end of the model's own fenced answer.
+#[test]
+fn edit_and_fill_keep_markdown_after_plain_code_blocks() {
+    let doc = "# Guide\n\nIntro.\n\n```\nnpm install\n```\n\nMiddle.\n\n```bash\nnpm test\n```\n\nThe end.\n";
+    let want = doc.replace("# Guide", "# User guide");
+    for ticks in ["```", "````"] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("README.md");
+        std::fs::write(&file, doc).unwrap();
+        let answer = format!("{ticks}markdown\n{want}{ticks}\n");
+        let stub = Stub::start(move |_, _| (200, reply(&answer)));
+        let cfg = stub_config(dir.path(), &stub.url);
+        mercury(dir.path(), &cfg)
+            .args(["edit", "README.md", "-i", "rename the heading", "--write"])
+            .assert()
+            .success();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), want);
+        let prompt = user_prompt(&stub.last()).to_string();
+        assert!(prompt.contains("````md\n# Guide"), "{prompt}");
+        assert!(
+            prompt.contains("open and close your answer with 4 backticks"),
+            "{prompt}"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("README.md");
+    std::fs::write(&file, "# Guide\n\n<!-- MERCURY:FILL usage -->\n\nEnd.\n").unwrap();
+    let stub = Stub::start(|_, _| {
+        (
+            200,
+            reply("```\nRun:\n\n```\nmake\n```\n\nThen:\n\n```\nmake test\n```\n```"),
+        )
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["fill", "README.md", "--write"])
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "# Guide\n\nRun:\n\n```\nmake\n```\n\nThen:\n\n```\nmake test\n```\n\nEnd.\n"
+    );
+}
+
+#[test]
+fn edit_refuses_to_leave_a_markdown_code_block_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("README.md");
+    let doc = "# Guide\n\n```\nnpm install\n```\n\nThe end.\n";
+    std::fs::write(&file, doc).unwrap();
+    let stub = Stub::start(|_, _| (200, reply("````\n# Guide\n\n```\nnpm install\n````")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["edit", "README.md", "-i", "x", "--write"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("unclosed code block"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), doc);
+}
+
 #[test]
 fn falls_back_when_first_provider_is_down() {
     let dir = tempfile::tempdir().unwrap();
@@ -958,6 +1020,67 @@ fn mcp_server_lists_and_calls_tools() {
         std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
         "b\n"
     );
+}
+
+#[test]
+fn mcp_diff_stat_returns_line_counts_instead_of_diffs() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```\nONE\ntwo\nthree\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let call = |id: u32, name: &str, args: Value| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": name, "arguments": args}})
+        .to_string()
+    };
+    let job = json!({"op": "edit", "file": "a.txt", "instruction": "x"});
+    let input = [
+        call(
+            1,
+            "mercury_edit",
+            json!({"files": ["a.txt"], "instruction": "x", "diff": "stat"}),
+        ),
+        call(2, "mercury_batch", json!({"jobs": [job], "diff": "stat"})),
+        call(
+            3,
+            "mercury_edit",
+            json!({"files": ["a.txt"], "instruction": "x"}),
+        ),
+        call(
+            4,
+            "mercury_edit",
+            json!({"files": ["a.txt"], "instruction": "x", "diff": "none"}),
+        ),
+    ]
+    .join("\n");
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let by_id = |id: u32| replies.iter().find(|r| r["id"] == id).unwrap();
+    for (id, list) in [(1, "files"), (2, "results")] {
+        let entry = &by_id(id)["result"]["structuredContent"][list][0];
+        assert!(entry.get("diff").is_none(), "{entry}");
+        assert_eq!((&entry["added"], &entry["removed"]), (&json!(2), &json!(1)));
+    }
+    let full = &by_id(3)["result"];
+    assert!(full["structuredContent"]["files"][0]["diff"].is_string());
+    // The text copy is the same report, without indentation.
+    let text = full["content"][0]["text"].as_str().unwrap();
+    assert!(!text.contains('\n'));
+    assert_eq!(
+        serde_json::from_str::<Value>(text).unwrap(),
+        full["structuredContent"]
+    );
+    assert_eq!(by_id(4)["error"]["code"], -32602);
 }
 
 #[test]
@@ -1593,7 +1716,7 @@ fn mcp_supports_fill_generate_and_batch_options_and_verify_implies_write() {
     let tools = replies[0]["result"]["tools"].as_array().unwrap();
     let fill_props = &tools[1]["inputSchema"]["properties"];
     assert!(fill_props.get("verify").is_some());
-    assert!(fill_props.get("context_files").is_some());
+    assert!(fill_props.get("context").is_some());
     assert!(fill_props.get("max_tokens").is_some());
     assert!(tools[2]["inputSchema"]["properties"]
         .get("max_tokens")
@@ -3849,7 +3972,7 @@ fn mcp_rejects_unknown_mistyped_and_non_object_arguments_before_provider_call() 
 }
 
 #[test]
-fn mcp_batch_supports_fail_fast_no_instructions_oneof_schema_and_jobs_index_errors() {
+fn mcp_batch_supports_fail_fast_no_instructions_job_schema_and_jobs_index_errors() {
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::start(|body, _| {
         if body.to_string().contains("FAIL_TRIGGER") {
@@ -3902,7 +4025,7 @@ fn mcp_batch_supports_fail_fast_no_instructions_oneof_schema_and_jobs_index_erro
             .unwrap_or_else(|| panic!("missing reply id {id} in {replies:?}"))
     };
 
-    // 1. tools/list exposes fail_fast, no_instructions, and jobs.items.oneOf
+    // 1. tools/list exposes fail_fast, no_instructions, and the job schema
     let batch_tool = reply_of(1)["result"]["tools"]
         .as_array()
         .unwrap()
@@ -3913,7 +4036,10 @@ fn mcp_batch_supports_fail_fast_no_instructions_oneof_schema_and_jobs_index_erro
     assert_eq!(props["fail_fast"]["type"], "boolean");
     assert_eq!(props["no_instructions"]["type"], "boolean");
     assert_eq!(props["jobs"]["items"]["type"], "object");
-    assert_eq!(props["jobs"]["items"]["oneOf"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        props["jobs"]["items"]["properties"]["op"]["enum"],
+        json!(["edit", "fill", "gen"])
+    );
 
     // 2. no_instructions: true omitted GLOBAL_INSTR_TOKEN
     assert_eq!(reply_of(2)["result"]["isError"], false);
@@ -8669,6 +8795,29 @@ fn docs_mcp_tool_schemas_match_tools_list() {
     let guide = std::fs::read_to_string(&guide_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", guide_path.display()));
 
+    fn table_params(section: &str) -> std::collections::BTreeSet<&str> {
+        section
+            .lines()
+            .filter_map(|line| {
+                let rest = line.trim().strip_prefix("| `")?;
+                Some(&rest[..rest.find("` |")?])
+            })
+            .collect()
+    }
+    // Parameters several tools take are described once.
+    let shared = table_params(
+        extract_markdown_section(&guide, "#### Shared parameters")
+            .expect("docs/AGENT_GUIDE.md is missing `#### Shared parameters`"),
+    );
+    let all: std::collections::BTreeSet<&str> = tools
+        .iter()
+        .flat_map(|t| t["inputSchema"]["properties"].as_object().unwrap().keys())
+        .map(String::as_str)
+        .collect();
+    for param in &shared {
+        assert!(all.contains(param), "no tool takes shared `{param}`");
+    }
+
     for tool in tools {
         let name = tool["name"].as_str().expect("tool must have a string name");
         let heading = format!("#### `{name}`");
@@ -8676,14 +8825,7 @@ fn docs_mcp_tool_schemas_match_tools_list() {
             panic!("docs/AGENT_GUIDE.md is missing a section headed `{heading}`")
         });
 
-        let documented: std::collections::BTreeSet<&str> = section
-            .lines()
-            .filter_map(|line| {
-                let rest = line.trim().strip_prefix("| `")?;
-                let end = rest.find("` |")?;
-                Some(&rest[..end])
-            })
-            .collect();
+        let documented = table_params(section);
 
         let properties = tool["inputSchema"]["properties"]
             .as_object()
@@ -8691,7 +8833,7 @@ fn docs_mcp_tool_schemas_match_tools_list() {
 
         for param in properties.keys() {
             assert!(
-                documented.contains(param.as_str()),
+                documented.contains(param.as_str()) || shared.contains(param.as_str()),
                 "docs/AGENT_GUIDE.md is missing MCP parameter `{param}` in the `{name}` table"
             );
         }
@@ -18236,6 +18378,40 @@ mod signal_shutdown_tests {
         assert_eq!(std::fs::read_to_string(&f2).unwrap(), "orig-b\n");
         assert_eq!(std::fs::read_to_string(&f3).unwrap(), "orig-c\n");
         assert_no_mercury_tmp_files(dir.path());
+    }
+
+    /// Node-based agent hosts leave a socket open on stdin and never write to it.
+    #[test]
+    fn gen_with_prompt_skips_a_silent_socket_but_reads_one_with_data() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        let dir = tempfile::tempdir().unwrap();
+        let stub = Stub::start(|req, _| (200, reply(&format!("echo:{}", user_prompt(req)))));
+        let cfg = stub_config(dir.path(), &stub.url);
+        let run = |sent: Option<&str>| {
+            let (mut ours, theirs) = UnixStream::pair().unwrap();
+            if let Some(text) = sent {
+                ours.write_all(text.as_bytes()).unwrap();
+                ours.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+            let child = mercury_std(dir.path(), &cfg)
+                .args(["-q", "gen", "say hi"])
+                .stdin(Stdio::from(OwnedFd::from(theirs)))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let t0 = std::time::Instant::now();
+            let out = child.wait_with_output().unwrap();
+            // `ours` stays open until here, so the child never sees EOF on its own.
+            drop(ours);
+            assert!(out.status.success(), "{out:?}");
+            assert!(t0.elapsed() < Duration::from_secs(20));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert_eq!(run(None), "echo:say hi\n");
+        assert_eq!(run(Some("data")), "echo:say hi\n\ndata\n");
     }
 
     #[test]
