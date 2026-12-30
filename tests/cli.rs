@@ -9023,41 +9023,6 @@ fn parse_help_subcommands(help: &str) -> Vec<String> {
     subcommands
 }
 
-fn parse_help_long_flags(help: &str) -> Vec<String> {
-    let mut flags = Vec::new();
-    let mut in_options = false;
-    for line in help.lines() {
-        let trimmed_line = line.trim();
-        if matches!(trimmed_line, "Options:" | "Global Options:") {
-            in_options = true;
-            continue;
-        }
-        if !in_options {
-            continue;
-        }
-        if trimmed_line.is_empty() {
-            in_options = false;
-            continue;
-        }
-        for tok in line.split_whitespace() {
-            let trimmed = tok.trim_end_matches(',');
-            if trimmed.starts_with("--")
-                && trimmed.len() > 2
-                && trimmed != "--help"
-                && trimmed != "--version"
-                && trimmed
-                    .chars()
-                    .skip(2)
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-            {
-                flags.push(trimmed.to_string());
-                break;
-            }
-        }
-    }
-    flags
-}
-
 fn extract_markdown_section<'a>(doc: &'a str, heading: &str) -> Option<&'a str> {
     let start = doc.find(heading)?;
     let rest = &doc[start + heading.len()..];
@@ -9090,7 +9055,7 @@ fn docs_mcp_tool_schemas_match_tools_list() {
         .expect("tools/list should return a tools array");
     assert!(!tools.is_empty(), "tools/list returned no tools");
 
-    let guide_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/AGENT_GUIDE.md");
+    let guide_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/REFERENCE.md");
     let guide = std::fs::read_to_string(&guide_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", guide_path.display()));
 
@@ -9106,7 +9071,7 @@ fn docs_mcp_tool_schemas_match_tools_list() {
     // Parameters several tools take are described once.
     let shared = table_params(
         extract_markdown_section(&guide, "#### Shared parameters")
-            .expect("docs/AGENT_GUIDE.md is missing `#### Shared parameters`"),
+            .expect("docs/REFERENCE.md is missing `#### Shared parameters`"),
     );
     let all: std::collections::BTreeSet<&str> = tools
         .iter()
@@ -9120,9 +9085,8 @@ fn docs_mcp_tool_schemas_match_tools_list() {
     for tool in tools {
         let name = tool["name"].as_str().expect("tool must have a string name");
         let heading = format!("#### `{name}`");
-        let section = extract_markdown_section(&guide, &heading).unwrap_or_else(|| {
-            panic!("docs/AGENT_GUIDE.md is missing a section headed `{heading}`")
-        });
+        let section = extract_markdown_section(&guide, &heading)
+            .unwrap_or_else(|| panic!("docs/REFERENCE.md is missing a section headed `{heading}`"));
 
         let documented = table_params(section);
 
@@ -9133,153 +9097,195 @@ fn docs_mcp_tool_schemas_match_tools_list() {
         for param in properties.keys() {
             assert!(
                 documented.contains(param.as_str()) || shared.contains(param.as_str()),
-                "docs/AGENT_GUIDE.md is missing MCP parameter `{param}` in the `{name}` table"
+                "docs/REFERENCE.md is missing MCP parameter `{param}` in the `{name}` table"
             );
         }
         for doc_param in &documented {
             assert!(
                 properties.contains_key(*doc_param),
-                "docs/AGENT_GUIDE.md documents unknown MCP parameter `{doc_param}` in the `{name}` table"
+                "docs/REFERENCE.md documents unknown MCP parameter `{doc_param}` in the `{name}` table"
             );
         }
     }
 }
 
+fn parse_help_long_flags(help: &str) -> Vec<String> {
+    let flags = help.lines().filter_map(help_line_flag);
+    flags
+        .filter(|flag| !matches!(*flag, "--help" | "--version"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// `mercury [PATH] --help`, the same on every platform and in every environment.
+fn help_text(path: &[&str]) -> String {
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
+    // clap prints the current value of variables such as MERCURY_MODEL.
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("MERCURY_") {
+            cmd.env_remove(name);
+        }
+    }
+    let out = cmd.args(path).arg("--help").assert().success();
+    String::from_utf8(out.get_output().stdout.clone())
+        .unwrap()
+        .replace("\r\n", "\n")
+        .replace("mercury.exe", "mercury")
+}
+
+/// The `--flag` that a line of help introduces, if it does.
+fn help_line_flag(line: &str) -> Option<&str> {
+    let flag = line
+        .split_whitespace()
+        .take(2)
+        .find(|word| word.starts_with("--"))?;
+    line.trim_start().starts_with('-').then_some(flag)
+}
+
+/// Append the section for one command, and those of its subcommands.
+fn cli_reference_section(path: &[&str], doc: &mut String) {
+    let help = help_text(path);
+    let (own, global) = help
+        .split_once("\nGlobal Options:\n")
+        .map_or((help.as_str(), ""), |(own, global)| (own, global));
+    let own: Vec<&str> = own.lines().map(str::trim_end).collect();
+    let own = own.join("\n");
+    doc.push_str(&format!(
+        "\n{} mercury {}\n\n```text\n{}\n```\n",
+        "#".repeat(path.len() + 1),
+        path.join(" "),
+        own.trim()
+    ));
+    let honored: Vec<String> = global
+        .lines()
+        .filter_map(help_line_flag)
+        .map(|flag| format!("`{flag}`"))
+        .collect();
+    if !honored.is_empty() {
+        doc.push_str(&format!("\nGlobal options: {}\n", honored.join(", ")));
+    }
+    for sub in parse_help_subcommands(&help) {
+        let mut path = path.to_vec();
+        path.push(&sub);
+        cli_reference_section(&path, doc);
+    }
+}
+
+/// `docs/CLI.md` is written by this test, so it always matches the binary.
 #[test]
-fn docs_cli_subcommands_and_flags_match_help() {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let docs: [(&str, String); 3] = [
-        "README.md",
-        "docs/AGENT_GUIDE.md",
-        "skills/mercury/SKILL.md",
-    ]
-    .map(|rel| {
-        let body = std::fs::read_to_string(manifest_dir.join(rel))
-            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
-        (rel, body)
-    });
-
-    let top_help_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
-        .arg("--help")
-        .assert()
-        .success()
-        .get_output()
-        .clone();
-    let top_help = String::from_utf8(top_help_out.stdout).unwrap();
-
-    let subcommands = parse_help_subcommands(&top_help);
-    assert!(
-        !subcommands.is_empty(),
-        "failed to parse subcommands from `mercury --help`"
+fn docs_cli_reference_matches_help() {
+    let top = help_text(&[]);
+    let lines: Vec<&str> = top.lines().map(str::trim_end).collect();
+    let mut doc = format!(
+        "# Command reference\n\n\
+         <!-- Generated from `mercury --help`. After changing the CLI, run:\n     \
+         MERCURY_UPDATE_DOCS=1 cargo test --test cli docs_cli_reference -->\n\n\
+         Every command and flag, as `--help` prints them. \
+         [REFERENCE.md](REFERENCE.md) explains how they work together.\n\n\
+         Global options can go before or after the command. Each command lists the ones it takes, \
+         and any other is a usage error.\n\n```text\n{}\n```\n",
+        lines.join("\n").trim()
     );
-    for subcmd in &subcommands {
-        let needle = format!("mercury {subcmd}");
-        for (rel, body) in &docs {
-            assert!(
-                body.contains(&needle),
-                "{rel} is missing shipped CLI subcommand `{subcmd}` (expected `{needle}`)"
-            );
+    let subcommands = parse_help_subcommands(&top);
+    assert!(subcommands.len() > 10, "could not parse `mercury --help`");
+    for sub in &subcommands {
+        cli_reference_section(&[sub], &mut doc);
+    }
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/CLI.md");
+    if std::env::var_os("MERCURY_UPDATE_DOCS").is_some() {
+        std::fs::write(&path, &doc).unwrap();
+    }
+    let on_disk = std::fs::read_to_string(&path)
+        .unwrap_or_default()
+        .replace("\r\n", "\n");
+    if on_disk != doc {
+        let (line, want) = doc
+            .lines()
+            .enumerate()
+            .find(|(i, line)| on_disk.lines().nth(*i) != Some(line))
+            .unwrap_or((on_disk.lines().count(), "(end of file)"));
+        panic!(
+            "docs/CLI.md is out of date at line {}: expected `{want}`. Run \
+             `MERCURY_UPDATE_DOCS=1 cargo test --test cli docs_cli_reference` and commit the result.",
+            line + 1
+        );
+    }
+}
+
+/// The words of a shell line up to a comment, a pipe or a redirect, with each quoted string as
+/// one word that never looks like a flag.
+fn shell_words(line: &str) -> Vec<String> {
+    let mut words = vec![String::new()];
+    let mut quoted = false;
+    for c in line.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                words.last_mut().unwrap().push('"');
+            }
+            _ if quoted => {}
+            '#' | '|' | '<' | '>' => break,
+            c if c.is_whitespace() => words.push(String::new()),
+            c => words.last_mut().unwrap().push(c),
         }
     }
+    words.retain(|word| !word.is_empty());
+    words
+}
 
-    let global_flags = parse_help_long_flags(&top_help);
-    assert!(
-        !global_flags.is_empty(),
-        "failed to parse global flags from `mercury --help`"
-    );
-    for flag in &global_flags {
+/// The guides people and agents read first show only commands that exist, and stay short: an
+/// agent pays for the skill and the guide in every session that loads them.
+#[test]
+fn docs_examples_use_real_commands_and_stay_short() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let subcommands = parse_help_subcommands(&help_text(&[]));
+    for (rel, max_bytes) in [
+        ("README.md", 10_000),
+        ("docs/REFERENCE.md", usize::MAX),
+        ("docs/AGENT_GUIDE.md", 6_000),
+        ("skills/mercury/SKILL.md", 4_000),
+    ] {
+        let doc = std::fs::read_to_string(root.join(rel)).unwrap();
         assert!(
-            docs[0].1.contains(flag),
-            "README.md is missing shipped global CLI flag `{flag}`"
+            doc.len() <= max_bytes,
+            "{rel} is {} bytes, over its {max_bytes}. Put details in docs/REFERENCE.md.",
+            doc.len()
         );
-    }
-
-    let edit_help_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
-        .args(["edit", "--help"])
-        .assert()
-        .success()
-        .get_output()
-        .clone();
-    let edit_flags = parse_help_long_flags(&String::from_utf8(edit_help_out.stdout).unwrap());
-
-    let gen_help_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
-        .args(["gen", "--help"])
-        .assert()
-        .success()
-        .get_output()
-        .clone();
-    let gen_flags = parse_help_long_flags(&String::from_utf8(gen_help_out.stdout).unwrap());
-
-    let batch_help_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
-        .args(["batch", "--help"])
-        .assert()
-        .success()
-        .get_output()
-        .clone();
-    let batch_flags = parse_help_long_flags(&String::from_utf8(batch_help_out.stdout).unwrap());
-
-    let init_help_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
-        .args(["init", "--help"])
-        .assert()
-        .success()
-        .get_output()
-        .clone();
-    let init_flags = parse_help_long_flags(&String::from_utf8(init_help_out.stdout).unwrap());
-
-    let key_flags = [
-        "--filename",
-        "--lines",
-        "--regex",
-        "--symbol",
-        "--context",
-        "--include-ignored",
-        "--max-tokens",
-        "--no-edit-guards",
-        "--failed-out",
-        "--fail-fast",
-        "--write",
-        "--confirm",
-        "--verify",
-        "--verify-timeout",
-        "--verify-retries",
-        "--code",
-        "--schema",
-        "--stream",
-        "--output",
-        "--continue",
-        "--cid",
-        "--profile",
-        "--config",
-        "--max-cost",
-        "--extra",
-        "--color",
-        "--dry-run",
-        "--json",
-        "--mcp",
-    ];
-    for flag in key_flags {
-        let flag_str = flag.to_string();
-        assert!(
-            global_flags.contains(&flag_str)
-                || edit_flags.contains(&flag_str)
-                || gen_flags.contains(&flag_str)
-                || batch_flags.contains(&flag_str)
-                || init_flags.contains(&flag_str),
-            "expected key flag `{flag}` to be present in CLI --help output"
-        );
-        for (rel, body) in &docs {
-            assert!(
-                body.contains(flag),
-                "{rel} is missing key CLI flag `{flag}`"
-            );
+        let mut examples = 0;
+        for line in doc.lines() {
+            let Some(at) = line
+                .find("mercury ")
+                .filter(|at| *at == 0 || line[..*at].ends_with("| ") || line[..*at].ends_with('`'))
+            else {
+                continue;
+            };
+            let command = &line[at..];
+            // Inline code ends at the backtick; a code block line has none outside quotes.
+            let command = if at > 0 && line[..at].ends_with('`') {
+                command.split('`').next().unwrap()
+            } else {
+                command
+            };
+            let words = shell_words(command);
+            let Some(sub) = words.get(1).filter(|sub| subcommands.contains(sub)) else {
+                continue;
+            };
+            examples += 1;
+            let mut help = help_text(&[sub]);
+            if let Some(nested) = words.get(2) {
+                if parse_help_subcommands(&help).contains(nested) {
+                    help = help_text(&[sub, nested]);
+                }
+            }
+            for flag in words.iter().filter(|word| word.starts_with("--")) {
+                assert!(
+                    help.lines().any(|line| help_line_flag(line) == Some(flag)),
+                    "{rel} shows `{flag}`, which `mercury {sub}` does not take: {line}"
+                );
+            }
         }
-    }
-
-    for (rel, body) in &docs {
-        assert!(
-            body.contains("`completions`, `gen --stream`, and `mcp`"),
-            "{rel} should list `completions`, `gen --stream`, and `mcp` as `--json` exclusions"
-        );
+        assert!(examples > 3, "{rel}: found only {examples} example(s)");
     }
 }
 

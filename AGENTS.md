@@ -17,7 +17,8 @@ A small, fast worker CLI that *other* agents call to do well-specified code edit
   - Truncated or empty model output is never applied.
   - A failed verify restores every file it touched.
   - Writes are atomic.
-- **Keep docs in sync.** Any PR that adds or changes a CLI subcommand, flag, batch JSONL field, or MCP tool parameter must update `README.md`, `docs/AGENT_GUIDE.md`, and `skills/mercury/SKILL.md` in the same PR. Drift-guard tests in `tests/cli.rs` enforce this in CI.
+- **Keep docs in sync.** `docs/CLI.md` is generated: after changing a command or flag, run `MERCURY_UPDATE_DOCS=1 cargo test --test cli docs_cli_reference` and commit it. Batch fields, MCP parameters, config keys and error codes go in `docs/REFERENCE.md`. Touch `README.md`, `docs/AGENT_GUIDE.md` and `skills/mercury/SKILL.md` only for something most callers need to know: agents load the last two into their context, and tests cap their size.
+- **Changelog:** one or two plain sentences per change, under `[Unreleased]`, about what a user notices. No field lists or implementation notes.
 - **Tests:** every behavior change comes with a test in `tests/cli.rs` (it runs the real binary against a stub server, so no API keys are needed) or a unit test.
 - Run `cargo fmt --all`, `cargo clippy --all-targets -- -D warnings`, `cargo test` and `cargo audit` before pushing.
 
@@ -27,6 +28,6 @@ Before starting a PR, check open GitHub issues and open pull requests to pick an
 
 ## Out of scope
 
-- Autonomous repair loops, planners, "swarms", watch modes. That was mercury 1.x and was removed on purpose (see the `8d59bd5` history).
+- Autonomous repair loops, planners, "swarms". That was mercury 1.x and was removed on purpose (see the `8d59bd5` history).
 - Any Inception Labs / Mercury API integration. That service is gone.
 - Benchmark harnesses that need checked-in corpora or network access in CI.
