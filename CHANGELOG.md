@@ -72,6 +72,8 @@ Notable changes to mercury. The format follows [Keep a Changelog](https://keepac
 - A file that changed on disk while the model was working is no longer overwritten. It is reported as `file_changed`.
 - `gen PROMPT` no longer hangs when stdin is an open socket nobody writes to, as under Claude Code and other Node-based hosts.
 - Ctrl-C and SIGTERM stop a running check, roll back its changes and clean up temporary files.
+- `gen -o tests/a.rs` writes only the code of the answer, not the code fence and the sentence around it.
+- A batch stopped with Ctrl-C reports the jobs it did not get to and saves them with `--failed-out`. They used to be missing from both, so a second run skipped them.
 - Files that cannot be restored after a failed check are reported, and the exit code is 1.
 - Two processes saving chat history at once no longer fail on Windows.
 - A provider priced at zero no longer fails a `--max-cost` run, and `stream_options = false` in `extra` is respected.

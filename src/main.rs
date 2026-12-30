@@ -2195,6 +2195,8 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 }
             });
             let client = ctx.client()?;
+            let code =
+                code || (schema.is_none() && output.as_deref().is_some_and(tasks::holds_code));
             let req = GenRequest {
                 prompt,
                 system: effective_system_arg,

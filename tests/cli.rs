@@ -31,6 +31,10 @@ impl Stub {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
+                // HTTP clients open spare connections and drop them unused.
+                if reader.fill_buf().map_or(true, <[u8]>::is_empty) {
+                    continue;
+                }
                 let mut len = 0usize;
                 let mut req_headers = std::collections::BTreeMap::new();
                 loop {
@@ -29862,5 +29866,85 @@ fn batch_shares_context_and_adds_up_usage() {
             each(0) + each(1),
             "{report}"
         );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stopped_batch_saves_the_jobs_it_never_ran() {
+    let dir = tempfile::tempdir().unwrap();
+    // The first job is done at once, the second never.
+    let stub = Stub::start(|req, _| {
+        if !user_prompt(req).contains("job 0") {
+            std::thread::sleep(Duration::from_secs(20));
+        }
+        (200, reply("ok"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let jobs: Vec<String> = (0..5)
+        .map(|i| json!({"op": "gen", "prompt": format!("job {i}")}).to_string())
+        .collect();
+    std::fs::write(dir.path().join("jobs.jsonl"), jobs.join("\n")).unwrap();
+    let child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("mercury"))
+        .current_dir(dir.path())
+        .env("MERCURY_CONFIG", &cfg)
+        .env("MERCURY_NO_LOG", "1")
+        .args([
+            "-j",
+            "1",
+            "batch",
+            "jobs.jsonl",
+            "--failed-out",
+            "failed.jsonl",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while stub.requests.lock().unwrap().len() < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the batch did not start"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // SAFETY: signals the child process spawned above.
+    assert_eq!(
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) },
+        0
+    );
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(130));
+    let results: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(results.len(), 5);
+    for (i, result) in results.iter().enumerate() {
+        assert_eq!(result["id"], i);
+        assert_eq!(result["ok"], i == 0);
+    }
+    assert_eq!(results[4]["error_code"], "cancelled");
+    let saved = std::fs::read_to_string(dir.path().join("failed.jsonl")).unwrap();
+    let left: Vec<&str> = saved.lines().collect();
+    assert_eq!(left, [&jobs[1], &jobs[2], &jobs[3], &jobs[4]]);
+}
+
+#[test]
+fn gen_output_keeps_only_the_code_in_a_source_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let answer = "Here you go:\n```rust\nfn a() {}\n```\nEnjoy!";
+    let stub = Stub::start(move |_, _| (200, reply(answer)));
+    let cfg = stub_config(dir.path(), &stub.url);
+    for (name, expected) in [("a.rs", "fn a() {}"), ("a.md", answer), ("a.txt", answer)] {
+        mercury(dir.path(), &cfg)
+            .args(["gen", "-o", name, "x"])
+            .assert()
+            .success();
+        let written = std::fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!(written.trim_end(), expected, "{name}");
     }
 }

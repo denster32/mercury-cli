@@ -730,8 +730,7 @@ fn build_file_request_with_overrides<'a>(
                 .flatten(),
             context: Vec::new(),
             history: Vec::new(),
-            // A fence or an introduction has no place in a source file.
-            code_only: schema.is_none() && (*code || !tasks::may_contain_fences(&job.path, "")),
+            code_only: schema.is_none() && (*code || tasks::holds_code(&job.path)),
             schema: schema.clone(),
             max_tokens: max_tokens.or(Some(MAX_NEW_FILE_TOKENS)),
             temperature,
@@ -1621,14 +1620,52 @@ where
 /// Like [`run_unordered_in_order`], invoking `on_complete(index, &value)` as
 /// each future resolves in completion order before restoring input order.
 /// When `shutdown` fires, queued items are not dispatched and in-flight
-/// futures are dropped immediately.
+/// futures are dropped immediately, so their values are missing.
 pub(crate) async fn run_unordered_in_order_with_progress<I, T, Fut, F, P>(
+    items: I,
+    concurrency: usize,
+    shutdown: Option<ShutdownRx>,
+    f: F,
+    on_complete: Option<P>,
+) -> Vec<T>
+where
+    I: IntoIterator,
+    F: FnMut(I::Item) -> Fut,
+    Fut: std::future::Future<Output = T>,
+    P: FnMut(usize, &T),
+{
+    let done = run_unordered_indexed(items, concurrency, shutdown, f, on_complete).await;
+    done.into_iter().map(|(_, value)| value).collect()
+}
+
+/// What a file or job that a stop signal kept from finishing reports.
+pub(crate) const NOT_RUN_MSG: &str = "interrupted before it finished";
+
+/// Put a value from `missing` where a stop signal left a gap, so that every
+/// one of the `len` items is accounted for, in input order.
+pub(crate) fn fill_gaps<T>(
+    done: Vec<(usize, T)>,
+    len: usize,
+    mut missing: impl FnMut(usize) -> T,
+) -> Vec<T> {
+    let mut done = done.into_iter().peekable();
+    (0..len)
+        .map(|i| match done.next_if(|(idx, _)| *idx == i) {
+            Some((_, value)) => value,
+            None => missing(i),
+        })
+        .collect()
+}
+
+/// The core of [`run_unordered_in_order_with_progress`]: every value that was
+/// finished, with the index of its item, in input order.
+pub(crate) async fn run_unordered_indexed<I, T, Fut, F, P>(
     items: I,
     concurrency: usize,
     mut shutdown: Option<ShutdownRx>,
     mut f: F,
     mut on_complete: Option<P>,
-) -> Vec<T>
+) -> Vec<(usize, T)>
 where
     I: IntoIterator,
     F: FnMut(I::Item) -> Fut,
@@ -1658,7 +1695,7 @@ where
     }
     drop(s);
     indexed.sort_unstable_by_key(|(idx, _)| *idx);
-    indexed.into_iter().map(|(_, value)| value).collect()
+    indexed
 }
 
 /// Like [`run_unordered_in_order`], but checks `stop` before dispatching each
@@ -1688,12 +1725,15 @@ where
         None::<fn(usize, &T)>,
     )
     .await
+    .into_iter()
+    .map(|(_, value)| value)
+    .collect()
 }
 
 /// Like [`run_unordered_in_order_with_stop`], invoking `on_complete(index, &value)`
 /// as each item resolves in completion order, including skipped items.
 /// When `shutdown` fires, queued items are not dispatched and in-flight
-/// futures are dropped immediately.
+/// futures are dropped immediately. The index says which are missing.
 pub(crate) async fn run_unordered_in_order_with_stop_and_progress<I, T, Fut, F, S, P>(
     items: I,
     concurrency: usize,
@@ -1702,7 +1742,7 @@ pub(crate) async fn run_unordered_in_order_with_stop_and_progress<I, T, Fut, F, 
     mut f: F,
     mut on_skip: S,
     on_complete: Option<P>,
-) -> Vec<T>
+) -> Vec<(usize, T)>
 where
     I: IntoIterator,
     F: FnMut(I::Item) -> Fut,
@@ -1710,7 +1750,7 @@ where
     S: FnMut(I::Item) -> T,
     P: FnMut(usize, &T),
 {
-    run_unordered_in_order_with_progress(
+    run_unordered_indexed(
         items,
         concurrency,
         shutdown,
@@ -2908,7 +2948,7 @@ where
     let total = jobs.len();
     let mut completed = 0usize;
     let mut failed_count = 0usize;
-    let mut files: Vec<FileReport> = run_unordered_in_order_with_progress(
+    let finished = run_unordered_indexed(
         0..jobs.len(),
         concurrency,
         opts.shutdown.clone(),
@@ -2938,6 +2978,13 @@ where
         }),
     )
     .await;
+    let mut files: Vec<FileReport> = fill_gaps(finished, jobs.len(), |i| {
+        failed(
+            &jobs[i].path,
+            NOT_RUN_MSG,
+            Some(crate::ErrorInfo::cancelled()),
+        )
+    });
 
     let mut usage = Usage::default();
     for f in &files {
@@ -4676,6 +4723,13 @@ mod tests {
             let err = validate_output_path(&link_to_file.join("nested.rs")).unwrap_err();
             assert!(err.chain().any(|c| c.is::<UsageError>()));
         }
+    }
+
+    #[test]
+    fn fill_gaps_restores_every_position() {
+        let done = vec![(1, "b"), (3, "d")];
+        assert_eq!(fill_gaps(done, 5, |_| "?"), ["?", "b", "?", "d", "?"]);
+        assert_eq!(fill_gaps(vec![(0, 1)], 1, |_| 0), [1]);
     }
 
     #[test]
@@ -6745,6 +6799,7 @@ mod order_tests {
             Some(|idx: usize, value: &String| seen.push((idx, value.clone()))),
         )
         .await;
+        let out: Vec<String> = out.into_iter().map(|(_, value)| value).collect();
         assert_eq!(out, vec!["done-0", "fail-1", "skip-2", "skip-3"]);
         assert_eq!(seen.len(), 4);
         assert!(seen.iter().any(|(idx, v)| *idx == 2 && v == "skip-2"));
