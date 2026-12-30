@@ -398,6 +398,18 @@ fn tool_list() -> Value {
             "exit_code": {"type": ["integer", "null"]},
             "duration_ms": {"type": "integer"},
             "output_tail": {"type": "string"},
+            "retries_used": {"type": "integer"},
+            "stop_reason": {"type": "string"},
+            "kept_passing": {
+                "type": "object",
+                "properties": {
+                    "kept": {"type": "integer"},
+                    "reverted": {"type": "integer"},
+                    "verify_runs": {"type": "integer"},
+                    "failure_tail": {"type": "string"}
+                },
+                "required": ["kept", "reverted", "verify_runs", "failure_tail"]
+            },
             "revert_errors": {
                 "type": "array",
                 "items": {
@@ -783,6 +795,8 @@ fn tool_list() -> Value {
                     "write": {"type": "boolean", "default": false},
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."},
                     "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
+                    "verify_retries": {"type": "integer", "default": 0, "minimum": 0, "maximum": ops::MAX_VERIFY_RETRIES, "description": "When verify fails, send its output back to the model up to this many times before giving up."},
+                    "keep_passing": {"type": "boolean", "default": false, "description": "When verify fails, revert only the files that make it fail and keep the rest."},
                     "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
                     "provider": {"type": "string", "description": "Optional provider name (or `auto`) to route this call to."},
                     "model": {"type": "string", "description": "Optional model ID override for this call."},
@@ -825,6 +839,8 @@ fn tool_list() -> Value {
                     "write": {"type": "boolean", "default": false},
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."},
                     "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
+                    "verify_retries": {"type": "integer", "default": 0, "minimum": 0, "maximum": ops::MAX_VERIFY_RETRIES, "description": "When verify fails, send its output back to the model up to this many times before giving up."},
+                    "keep_passing": {"type": "boolean", "default": false, "description": "When verify fails, revert only the files that make it fail and keep the rest."},
                     "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
                     "provider": {"type": "string", "description": "Optional provider name (or `auto`) to route this call to."},
                     "model": {"type": "string", "description": "Optional model ID override for this call."},
@@ -887,6 +903,8 @@ fn tool_list() -> Value {
                     "write": {"type": "boolean", "default": false},
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every written file. Implies write=true."},
                     "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
+                    "verify_retries": {"type": "integer", "default": 0, "minimum": 0, "maximum": ops::MAX_VERIFY_RETRIES, "description": "When verify fails, send its output back to the model up to this many times before giving up."},
+                    "keep_passing": {"type": "boolean", "default": false, "description": "When verify fails, revert only the files that make it fail and keep the rest."},
                     "profile": {"type": "string", "description": "Optional default sampler profile name for jobs in this batch (overridden by a per-job profile)."},
                     "provider": {"type": "string", "description": "Optional default provider name (or `auto`) for jobs in this batch (overridden by a per-job provider)."},
                     "model": {"type": "string", "description": "Optional default model ID override for jobs in this batch (overridden by a per-job model)."},
@@ -1571,6 +1589,7 @@ async fn run_file_tool(
     task: FileTask,
 ) -> std::result::Result<(Value, bool), McpError> {
     validate_commit_message(exec.commit_message.as_deref())?;
+    exec.verify.validate().map_err(McpError::InvalidParams)?;
     let client = scope_call_client(client, exec.overrides)?;
     let dry_run = base.dry_run || exec.dry_run;
     let write = exec.verify.effective_write();
@@ -1856,6 +1875,7 @@ async fn call_tool(
                 )));
             }
             validate_commit_message(parsed.commit_message.as_deref())?;
+            parsed.verify.validate().map_err(McpError::InvalidParams)?;
             let resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
             let client = scope_call_client(&resolved.client, &parsed.overrides)?;
             let base = &resolved.base;
@@ -3019,6 +3039,7 @@ mod tests {
             verify: Some("cargo check".into()),
             verify_timeout: Some(ops::DEFAULT_VERIFY_TIMEOUT_SECS),
             verify_retries: 0,
+            keep_passing: false,
         };
 
         assert_tool_contract(
