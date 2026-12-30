@@ -76,6 +76,8 @@ fn writing() -> Value {
         "write": flag("Apply the changes. Without it you only get diffs."),
         "verify": {"type": "string", "description": "Shell command to run after writing (implies write). If it fails, every file is restored."},
         "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds."},
+        "verify_retries": {"type": "integer", "default": 0, "maximum": ops::MAX_VERIFY_RETRIES, "description": "Send verify errors back to the model up to N times."},
+        "keep_passing": flag("If verify fails, restore only the files that make it fail."),
         "diff": {"type": "string", "enum": ["full", "stat"], "default": "full", "description": "`stat` returns added/removed line counts instead of diffs, for big runs you check with verify."},
         "require_clean_git": flag("Refuse to touch files with uncommitted changes."),
         "auto_commit": {"type": "boolean", "description": "Commit the written files once verified."},
@@ -154,7 +156,11 @@ pub(crate) fn tool_list() -> Value {
                 "exit_code": {"type": ["integer", "null"]},
                 "duration_ms": {"type": "integer"},
                 "output_tail": {"type": "string"},
-                "revert_errors": {"type": "array"}
+                "revert_errors": {"type": "array"},
+                "repair_errors": {"type": "array"},
+                "retries_used": {"type": "integer"},
+                "stop_reason": {"type": "string"},
+                "kept_passing": {"type": "object"}
             }),
             &["command", "passed", "output_tail"],
         ),

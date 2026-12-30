@@ -535,6 +535,9 @@ struct ApplyArgs {
         value_parser = clap::value_parser!(u32).range(0..=ops::MAX_VERIFY_RETRIES as i64)
     )]
     verify_retries: u32,
+    /// When --verify fails, revert only the files that make it fail and keep the rest (exit 4). Re-runs the command up to 12 times to find them.
+    #[arg(long)]
+    keep_passing: bool,
     /// Refuse to write if any target file has uncommitted or untracked git changes.
     #[arg(long)]
     require_clean_git: bool,
@@ -580,6 +583,7 @@ impl ApplyArgs {
             verify: self.verify,
             verify_timeout: Some(self.timeout.verify_timeout),
             verify_retries: self.verify_retries,
+            keep_passing: self.keep_passing,
         }
     }
 }
@@ -908,7 +912,13 @@ fn format_verify_retry_suffix(v: &VerifyReport) -> String {
 fn write_verify_status(verify: Option<&VerifyReport>, quiet: bool, stderr: &mut impl Write) {
     if let Some(v) = verify {
         let retry_suffix = format_verify_retry_suffix(v);
-        if v.passed {
+        if let Some(k) = v.kept_passing.as_ref().filter(|_| v.passed) {
+            let _ = writeln!(
+                stderr,
+                "mercury: verify FAILED with every edit applied ({}); kept {} file(s), reverted {} ({} extra check run(s)){retry_suffix}:\n{}",
+                v.command, k.kept, k.reverted, k.verify_runs, k.failure_tail
+            );
+        } else if v.passed {
             if !quiet {
                 let _ = writeln!(
                     stderr,
@@ -5127,6 +5137,13 @@ fn check_usage(
         {
             "--verify-retries requires --verify"
         }
+        Command::Edit { apply, .. }
+        | Command::Fill { apply, .. }
+        | Command::Batch { apply, .. }
+            if apply.keep_passing && apply.verify.is_none() =>
+        {
+            "--keep-passing requires --verify"
+        }
         Command::Batch { file, .. }
             if file.as_ref().is_none_or(|p| p.as_os_str() == "-") && stdin_is_terminal =>
         {
@@ -5400,6 +5417,7 @@ mod tests {
             confirm: false,
             verify: None,
             verify_retries: 0,
+            keep_passing: false,
             require_clean_git: false,
             auto_commit: false,
             no_auto_commit: false,
@@ -5885,6 +5903,7 @@ mod tests {
             retries_used: None,
             stop_reason: None,
             repair_errors: Vec::new(),
+            kept_passing: None,
         }
     }
 
@@ -7533,6 +7552,7 @@ mod tests {
                 confirm: false,
                 verify: verify.map(str::to_string),
                 verify_retries: 0,
+                keep_passing: false,
                 require_clean_git: false,
                 auto_commit: false,
                 no_auto_commit: false,
@@ -7565,6 +7585,7 @@ mod tests {
                 confirm: false,
                 verify: verify.map(str::to_string),
                 verify_retries: 0,
+                keep_passing: false,
                 require_clean_git: false,
                 auto_commit: false,
                 no_auto_commit: false,

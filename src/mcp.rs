@@ -1041,6 +1041,7 @@ async fn run_file_tool(
     task: FileTask,
 ) -> std::result::Result<(Value, bool), McpError> {
     validate_commit_message(exec.commit_message.as_deref())?;
+    exec.verify.validate().map_err(McpError::InvalidParams)?;
     let client = scope_call_client(client, exec.overrides)?;
     let dry_run = base.dry_run || exec.dry_run;
     let write = exec.verify.effective_write();
@@ -1329,6 +1330,7 @@ async fn call_tool(
                 )));
             }
             validate_commit_message(parsed.commit_message.as_deref())?;
+            parsed.verify.validate().map_err(McpError::InvalidParams)?;
             let resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
             let client = scope_call_client(&resolved.client, &parsed.overrides)?;
             let base = &resolved.base;
@@ -2508,6 +2510,7 @@ mod tests {
             verify: Some("cargo check".into()),
             verify_timeout: Some(ops::DEFAULT_VERIFY_TIMEOUT_SECS),
             verify_retries: 0,
+            keep_passing: false,
         };
 
         assert_tool_contract(

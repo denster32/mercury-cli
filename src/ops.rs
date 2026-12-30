@@ -19,6 +19,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{watch, Semaphore};
 
 use crate::provider::{Client, Message, RequestEstimate, Usage};
+use crate::salvage;
 use crate::tasks::{self, EditRequest, FillRequest, GenRequest, Meta};
 use crate::UsageError;
 
@@ -237,12 +238,43 @@ pub struct VerifyOptions {
     pub verify: Option<String>,
     #[serde(default)]
     pub verify_timeout: Option<u64>,
-    #[serde(skip)]
+    #[serde(default)]
     pub verify_retries: u32,
+    #[serde(default)]
+    pub keep_passing: bool,
 }
 
 impl VerifyOptions {
-    pub const KEYS: &'static [&'static str] = &["write", "verify", "verify_timeout"];
+    pub const KEYS: &'static [&'static str] = &[
+        "write",
+        "verify",
+        "verify_timeout",
+        "verify_retries",
+        "keep_passing",
+    ];
+
+    /// Reject combinations the CLI refuses at parse time.
+    pub fn validate(&self) -> Result<()> {
+        if self.verify_retries > MAX_VERIFY_RETRIES {
+            return Err(crate::UsageError::new(format!(
+                "`verify_retries` must be between 0 and {MAX_VERIFY_RETRIES}"
+            ))
+            .into());
+        }
+        if self.verify.is_none() {
+            for (set, name) in [
+                (self.verify_retries > 0, "verify_retries"),
+                (self.keep_passing, "keep_passing"),
+            ] {
+                if set {
+                    return Err(
+                        crate::UsageError::new(format!("`{name}` requires `verify`")).into(),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 
     pub fn effective_write(&self) -> bool {
         self.write || self.verify.is_some()
@@ -292,6 +324,8 @@ pub struct RunOptions {
     pub verify: Option<String>,
     pub verify_timeout: Duration,
     pub verify_retries: u32,
+    /// When `verify` fails, revert only the files that make it fail.
+    pub keep_passing: bool,
     pub concurrency: usize,
     pub context: Vec<(String, String)>,
     pub instructions: Option<String>,
@@ -330,6 +364,7 @@ impl RunOptions {
                 out.verify_timeout = Duration::from_secs(timeout);
             }
             out.verify_retries = v.verify_retries;
+            out.keep_passing = v.keep_passing;
         }
         out
     }
@@ -448,6 +483,19 @@ pub struct VerifyReport {
     pub stop_reason: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub repair_errors: Vec<RepairError>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kept_passing: Option<KeptPassing>,
+}
+
+/// What `--keep-passing` saved from a failed `--verify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KeptPassing {
+    pub kept: usize,
+    pub reverted: usize,
+    /// Extra runs of the verify command it took to find out.
+    pub verify_runs: u32,
+    /// Last lines of the run that failed with every edit applied.
+    pub failure_tail: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1267,6 +1315,7 @@ pub async fn run_verify_with_shutdown(
             retries_used: None,
             stop_reason: None,
             repair_errors: Vec::new(),
+            kept_passing: None,
         };
     }
     #[cfg(windows)]
@@ -1306,6 +1355,7 @@ pub async fn run_verify_with_shutdown(
                 retries_used: None,
                 stop_reason: None,
                 repair_errors: Vec::new(),
+                kept_passing: None,
             }
         }
         Ok(child) => child,
@@ -1372,6 +1422,7 @@ pub async fn run_verify_with_shutdown(
                 retries_used: None,
                 stop_reason: None,
                 repair_errors: Vec::new(),
+                kept_passing: None,
             }
         }
         WaitOutcome::Shutdown(sig) => {
@@ -1388,6 +1439,7 @@ pub async fn run_verify_with_shutdown(
                 retries_used: None,
                 stop_reason: None,
                 repair_errors: Vec::new(),
+                kept_passing: None,
             }
         }
         WaitOutcome::Finished(Err(e)) => {
@@ -1403,6 +1455,7 @@ pub async fn run_verify_with_shutdown(
                 retries_used: None,
                 stop_reason: None,
                 repair_errors: Vec::new(),
+                kept_passing: None,
             }
         }
         WaitOutcome::Finished(Ok(status)) => {
@@ -1420,6 +1473,7 @@ pub async fn run_verify_with_shutdown(
                 retries_used: None,
                 stop_reason: None,
                 repair_errors: Vec::new(),
+                kept_passing: None,
             }
         }
     }
@@ -1917,7 +1971,7 @@ where
         return PostWriteOutcome::default();
     }
 
-    if opts.verify_retries == 0 || opts.verify.is_none() {
+    if (opts.verify_retries == 0 && !opts.keep_passing) || opts.verify.is_none() {
         let mut entries: Vec<(&Path, &mut FileReport)> = targets
             .iter_mut()
             .map(|t| (t.path, &mut *t.report))
@@ -2024,9 +2078,20 @@ where
         }
 
         retries_used += 1;
+        // Re-prompt only the files the output names. Asking for all of them
+        // again costs a full rewrite each and risks breaking good ones.
+        let repairing: Vec<usize> = {
+            let paths: Vec<&Path> = touched.iter().map(|&i| targets[i].path).collect();
+            let blamed = salvage::blamed_files(&verify_report.output_tail, &paths);
+            if blamed.is_empty() {
+                touched.clone()
+            } else {
+                blamed.into_iter().map(|b| touched[b]).collect()
+            }
+        };
         let repair_results: Vec<Result<tasks::EditOutcome>> =
-            run_unordered_in_order(0..touched.len(), opts.concurrency, |pos| {
-                let idx = touched[pos];
+            run_unordered_in_order(0..repairing.len(), opts.concurrency, |pos| {
+                let idx = repairing[pos];
                 let target = &targets[idx];
                 let instruction = build_repair_instruction(target.task, &verify_report);
                 let candidate = target.report.new_content.as_deref().unwrap_or_default();
@@ -2091,10 +2156,10 @@ where
             })
             .await;
 
-        let mut repaired: Vec<(usize, String)> = Vec::with_capacity(touched.len());
+        let mut repaired: Vec<(usize, String)> = Vec::with_capacity(repairing.len());
         let mut any_repair_failed = false;
         let mut any_budget_error = false;
-        for (&idx, res) in touched.iter().zip(repair_results) {
+        for (&idx, res) in repairing.iter().zip(repair_results) {
             match res {
                 Ok(outcome) => {
                     if let Some(usage) = total_usage.as_deref_mut() {
@@ -2258,8 +2323,21 @@ where
             stop_reason = Some("retries_exhausted".to_string());
         }
     }
-    verify_report.retries_used = Some(retries_used);
-    verify_report.stop_reason = stop_reason;
+    if !verify_report.passed
+        && opts.keep_passing
+        && shutdown_signal(opts.shutdown.as_ref()).is_none()
+    {
+        if let Some(kept) =
+            keep_passing_edits(targets, &touched, opts, cmd, &verify_report.output_tail).await
+        {
+            verify_report = kept;
+            stop_reason = Some("kept_passing".to_string());
+        }
+    }
+    if opts.verify_retries > 0 {
+        verify_report.retries_used = Some(retries_used);
+        verify_report.stop_reason = stop_reason;
+    }
     verify_report.repair_errors = repair_errors;
 
     let undo_saved = if !verify_report.passed {
@@ -2308,6 +2386,128 @@ where
         commit_error,
         undo_saved,
     }
+}
+
+/// After a failed verify, revert only the edits that make it fail. Returns the
+/// passing report for what is left on disk, or `None` when nothing can be kept
+/// (the caller then rolls every file back).
+async fn keep_passing_edits(
+    targets: &mut [RepairTarget<'_>],
+    touched: &[usize],
+    opts: &RunOptions,
+    cmd: &str,
+    failure_tail: &str,
+) -> Option<VerifyReport> {
+    struct Edit {
+        path: PathBuf,
+        original: String,
+        edited: String,
+    }
+    let edits: Arc<Vec<Edit>> = Arc::new(
+        touched
+            .iter()
+            .map(|&i| {
+                let t = &targets[i];
+                Edit {
+                    path: t.path.to_path_buf(),
+                    original: t.report.original().unwrap_or_default().to_string(),
+                    edited: t.report.new_content.clone().unwrap_or_default(),
+                }
+            })
+            .collect(),
+    );
+    let on_disk = Arc::new(std::sync::Mutex::new(vec![true; edits.len()]));
+    let (cmd, timeout, shutdown) = (cmd.to_string(), opts.verify_timeout, opts.shutdown.clone());
+    let concurrency = opts.concurrency;
+    let mut trial = {
+        let edits = Arc::clone(&edits);
+        move |want: Vec<bool>| -> BoxFuture<'static, Option<salvage::Trial<VerifyReport>>> {
+            let (edits, on_disk) = (Arc::clone(&edits), Arc::clone(&on_disk));
+            let (cmd, shutdown) = (cmd.clone(), shutdown.clone());
+            Box::pin(async move {
+                let have = on_disk.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let writes: Vec<(&Path, &str)> = (0..edits.len())
+                    .filter(|&i| have[i] != want[i])
+                    .map(|i| {
+                        let e = &edits[i];
+                        let content = if want[i] { &e.edited } else { &e.original };
+                        (e.path.as_path(), content.as_str())
+                    })
+                    .collect();
+                let results = write_atomic_many(&writes, concurrency).await;
+                if results.iter().any(Result::is_err) {
+                    return None;
+                }
+                *on_disk.lock().unwrap_or_else(|e| e.into_inner()) = want;
+                let report = run_verify_with_shutdown(&cmd, timeout, shutdown.clone()).await;
+                if shutdown_signal(shutdown.as_ref()).is_some() {
+                    return None;
+                }
+                Some(salvage::Trial {
+                    passed: report.passed,
+                    output: report.output_tail.clone(),
+                    report,
+                })
+            })
+        }
+    };
+    let paths: Vec<&Path> = edits.iter().map(|e| e.path.as_path()).collect();
+    let found = salvage::find_passing_subset(
+        &paths,
+        failure_tail,
+        salvage::MAX_KEEP_PASSING_RUNS,
+        &mut trial,
+    )
+    .await?;
+    // A bisection can end on a failed trial; put the winning set back.
+    let writes: Vec<(&Path, &str)> = edits
+        .iter()
+        .zip(&found.keep)
+        .map(|(e, &keep)| {
+            let content = if keep { &e.edited } else { &e.original };
+            (e.path.as_path(), content.as_str())
+        })
+        .collect();
+    let stale = {
+        let mut stale = Vec::new();
+        for &(path, content) in &writes {
+            if !matches!(tokio::fs::read(path).await, Ok(b) if b == content.as_bytes()) {
+                stale.push((path, content));
+            }
+        }
+        stale
+    };
+    if write_atomic_many(&stale, concurrency)
+        .await
+        .iter()
+        .any(Result::is_err)
+    {
+        return None;
+    }
+    let mut reverted = 0;
+    for (&i, &keep) in touched.iter().zip(&found.keep) {
+        if keep {
+            continue;
+        }
+        reverted += 1;
+        let report = &mut *targets[i].report;
+        report.written = false;
+        report.reverted = true;
+        report.ok = false;
+        report.error = Some(format!(
+            "{}: reverted, `{}` fails with this edit",
+            report.path, found.report.command
+        ));
+        report.error_info = Some(crate::ErrorInfo::new("verify_failed", false));
+    }
+    let mut passing = found.report;
+    passing.kept_passing = Some(KeptPassing {
+        kept: edits.len() - reverted,
+        reverted,
+        verify_runs: found.runs,
+        failure_tail: failure_tail.to_string(),
+    });
+    Some(passing)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -6497,6 +6697,7 @@ mod order_tests {
             verify: Some("cargo check".into()),
             verify_timeout: None,
             verify_retries: 0,
+            keep_passing: false,
         };
         assert!(verify_default_timeout.effective_write());
         let merged = base.with_overrides(&overrides, Some(&verify_default_timeout));
@@ -6516,6 +6717,7 @@ mod order_tests {
             verify: Some("cargo test".into()),
             verify_timeout: Some(45),
             verify_retries: 2,
+            keep_passing: true,
         };
         let merged_timeout =
             base.with_overrides(&ExecOverrides::default(), Some(&verify_custom_timeout));
@@ -7580,6 +7782,7 @@ fn demo() {
             retries_used: None,
             stop_reason: None,
             repair_errors: Vec::new(),
+            kept_passing: None,
         };
         let base_val = serde_json::to_value(&base).unwrap();
         assert!(base_val.get("retries_used").is_none());

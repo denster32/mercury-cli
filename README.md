@@ -75,6 +75,7 @@ mercury edit src/*.rs --regex "struct Config\s*\{[^}]*\}" -i "..." # target a un
 mercury edit src/*.rs -i "..." --max-tokens 1024 --verify "cargo test -q"  # auto-rollback on failure (--verify-timeout SECS, default 600; --verify-retries N, 0-5 bounded repair loop; --no-edit-guards for intentional large deletions; --require-clean-git refuses dirty git targets; --auto-commit / --no-auto-commit / --commit-message MSG commit only written files after verified writes; --no-undo skips undo snapshots)
 mercury edit handler.go -i "..." -c types.go -c "pkg/models/**/*.go"       # read-only context files, directories, globs, or HTTP(S) URLs (--context; HTML stripped, 512 KiB cap, SSRF-guarded; add --include-ignored for .gitignore'd/hidden files)
 mercury edit src/*.rs -i "..." --system "Use anyhow::Context for IO errors" # extra per-call system rule (--system-file PATH loads from a file; --no-instructions skips config rules)
+mercury edit "src/**/*.rs" -i "..." --verify "cargo check" --keep-passing   # one bad file no longer costs the batch: revert only the files that fail the check, keep the rest (exit 4)
 mercury edit src/*.rs --instruction-file refactor.txt --confirm             # load multi-line instructions from a UTF-8 file (works with --confirm and stdin target `-`)
 cat src/lib.rs | mercury edit - --filename src/lib.rs -i "add error check"  # stdin filter mode: writes edited code to stdout (stats on stderr)
 
@@ -142,7 +143,7 @@ Global flags can be passed before or after a subcommand, and each subcommand's `
 | 1 | Error (config, provider, I/O), every batch job failed, or `--verify` rollback failed (dirty tree) |
 | 2 | Usage error |
 | 3 | `--verify` failed; every change was cleanly rolled back |
-| 4 | Partial: some jobs failed, or output was truncated |
+| 4 | Partial: some jobs failed, output was truncated, or `--keep-passing` reverted some files |
 | 130 | Interrupted by `SIGINT` (active verify stopped and changes rolled back) |
 | 143 | Terminated by `SIGTERM` (active verify stopped and changes rolled back) |
 

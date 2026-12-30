@@ -23977,6 +23977,170 @@ fn verify_retries_usage_validation() {
         .code(2);
 }
 
+/// Six files, one instruction; the model breaks the ones in `bad` (marked BAD).
+#[cfg(unix)]
+fn keep_passing_fixture(bad: &'static [usize]) -> (tempfile::TempDir, PathBuf, Stub) {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..6 {
+        std::fs::write(dir.path().join(format!("f{i}.rs")), format!("// old {i}\n")).unwrap();
+    }
+    let stub = Stub::start(move |req, _| {
+        let prompt = user_prompt(req);
+        let i = (0..6)
+            .find(|i| prompt.contains(&format!("`f{i}.rs`")))
+            .unwrap();
+        let repaired = prompt.contains("failed verification");
+        let word = if bad.contains(&i) && !repaired {
+            "BAD"
+        } else {
+            "new"
+        };
+        (200, reply(&format!("```\n// {word} {i}\n```")))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    (dir, cfg, stub)
+}
+
+#[cfg(unix)]
+#[test]
+fn keep_passing_reverts_only_the_files_that_fail_verify() {
+    // `grep -n` names the culprits; `grep -q` leaves mercury to bisect.
+    for (check, bad, runs) in [
+        ("! grep -n BAD f*.rs", &[1usize, 4][..], 1),
+        ("! grep -q BAD f*.rs", &[4][..], 5),
+    ] {
+        let (dir, cfg, _stub) = keep_passing_fixture(bad);
+        let state = tempfile::tempdir().unwrap();
+        let mut args = vec!["edit"];
+        let names: Vec<String> = (0..6).map(|i| format!("f{i}.rs")).collect();
+        args.extend(names.iter().map(String::as_str));
+        args.extend(["-i", "x", "--keep-passing", "--json", "--verify", check]);
+        let out = mercury(dir.path(), &cfg)
+            .env("XDG_STATE_HOME", state.path())
+            .args(&args)
+            .assert()
+            .code(4)
+            .get_output()
+            .clone();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["verify"]["passed"], true);
+        let kept = &v["verify"]["kept_passing"];
+        assert_eq!(kept["kept"], 6 - bad.len());
+        assert_eq!(kept["reverted"], bad.len());
+        assert!(kept["verify_runs"].as_u64().unwrap() <= runs, "{kept}");
+        for i in 0..6 {
+            let text = std::fs::read_to_string(dir.path().join(format!("f{i}.rs"))).unwrap();
+            let file = &v["files"][i];
+            if bad.contains(&i) {
+                assert_eq!(text, format!("// old {i}\n"));
+                assert_eq!(file["reverted"], true);
+                assert_eq!(file["error_code"], "verify_failed");
+            } else {
+                assert_eq!(text, format!("// new {i}\n"));
+                assert_eq!(file["written"], true);
+            }
+        }
+        // The files that stayed can still be undone.
+        mercury(dir.path(), &cfg)
+            .env("XDG_STATE_HOME", state.path())
+            .arg("undo")
+            .assert()
+            .success();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("f0.rs")).unwrap(),
+            "// old 0\n"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn keep_passing_rolls_everything_back_when_the_check_never_passes() {
+    let (dir, cfg, _stub) = keep_passing_fixture(&[1]);
+    mercury(dir.path(), &cfg)
+        .args(["edit", "f0.rs", "f1.rs", "-i", "x", "--keep-passing"])
+        .args(["--verify", "exit 1"])
+        .assert()
+        .code(3)
+        .stderr(predicates::str::contains("all changes rolled back"));
+    for i in 0..2 {
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(format!("f{i}.rs"))).unwrap(),
+            format!("// old {i}\n")
+        );
+    }
+    mercury(dir.path(), &cfg)
+        .args(["edit", "f0.rs", "-i", "x", "--keep-passing"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains(
+            "--keep-passing requires --verify",
+        ));
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_retries_reprompt_only_the_files_the_check_names() {
+    let (dir, cfg, stub) = keep_passing_fixture(&[3]);
+    mercury(dir.path(), &cfg)
+        .args(["edit", "f*.rs", "-i", "x", "--verify-retries", "1"])
+        .args(["--verify", "! grep -n BAD f*.rs"])
+        .assert()
+        .success();
+    let prompts: Vec<String> = stub
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(user_prompt)
+        .collect();
+    assert_eq!(prompts.len(), 7, "six edits and one repair");
+    assert!(prompts[6].contains("`f3.rs`"));
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_edit_accepts_keep_passing_and_verify_retries() {
+    let (dir, cfg, _stub) = keep_passing_fixture(&[1]);
+    let call = |id: u32, extra: Value| {
+        let mut args = json!({"files": ["f0.rs", "f1.rs"], "instruction": "x"});
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "mercury_edit", "arguments": args}})
+        .to_string()
+    };
+    let input = [
+        call(1, json!({"keep_passing": true})),
+        call(2, json!({"verify": "true", "verify_retries": 9})),
+        call(
+            3,
+            json!({"verify": "! grep -n BAD f*.rs", "keep_passing": true}),
+        ),
+    ]
+    .join("\n");
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let by_id = |id: u32| replies.iter().find(|r| r["id"] == id).unwrap();
+    assert_eq!(by_id(1)["error"]["code"], -32602);
+    assert_eq!(by_id(2)["error"]["code"], -32602);
+    let v = &by_id(3)["result"]["structuredContent"];
+    assert_eq!(v["verify"]["kept_passing"]["kept"], 1);
+    assert_eq!(v["files"][1]["reverted"], true);
+}
+
 #[test]
 fn verify_retries_edit_recovers_and_saves_single_pre_run_undo_snapshot() {
     let dir = tempfile::tempdir().unwrap();
