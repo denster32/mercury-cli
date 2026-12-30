@@ -4,9 +4,12 @@
 mercury chat -c src/main.rs --system "Be concise"                  # attaches `--context` once on the first turn (`--include-ignored`, `--no-instructions`, `--max-tokens`, `--no-stream`)
 mercury chat --continue                                            # resume the latest saved conversation (or `--cid <ID>` / `--conversation <ID>`); persists turns when `history = true` and `--no-log` is unset
 
-# Undo: restore overwritten files or remove newly created files from the most recent write run in this workspace (edit/fill/batch/gen --output).
+# Undo: inspect, restore overwritten files, or remove newly created files from write runs in this workspace (edit/fill/batch/gen --output).
 mercury undo                                                       # restores/removes files atomically; refuses if files changed on disk since mercury wrote them
-mercury undo --dry-run --json                                      # preview paths that would be restored or removed without touching disk
+mercury undo --list                                                # list retained snapshots (up to 20 per workspace, newest first) with ID, timestamp, command, and files
+mercury undo --diff                                                # preview unified revert diffs without modifying disk or consuming the snapshot (respects --color)
+mercury undo --dry-run --json                                      # preview paths (restored/removed) and revert diffs without touching disk
+mercury undo --id <SNAPSHOT_ID>                                    # restore a specific retained snapshot by ID
 mercury undo --force                                               # override post-write drift checks and restore/remove anyway
 
 **A fast, cheap code worker that other AI agents call.**
@@ -19,7 +22,7 @@ mercury edit src/**/*.rs -i "replace log::info! with tracing::info!" --verify "c
 ```
 
 - **Diffusion first, never locked in.** Any OpenAI-compatible `/chat/completions` endpoint works. Built-in presets: a local diffusion LLM (LLaDA 2.1 via SGLang), hosted LLaDA 2.1 on ZenMux, and a cheap autoregressive fallback on OpenRouter. `auto` tries them in order.
-- **Built for agents.** Non-interactive, `--json` everywhere, stdin input, documented exit codes, and an **MCP server** (`mercury mcp`) so agents get native `mercury_edit` / `mercury_fill` / `mercury_generate` / `mercury_batch` / `mercury_undo` tools.
+- **Built for agents.** Non-interactive, `--json` everywhere, stdin input, documented exit codes, and an **MCP server** (`mercury mcp`) so agents get native `mercury_status` / `mercury_edit` / `mercury_fill` / `mercury_generate` / `mercury_batch` / `mercury_undo` tools with per-call `provider`, `model`, and `max_cost` overrides.
 - **Safe by default.** Shows diffs unless you pass `--write` (or `--confirm` to review and approve each file interactively). `--verify CMD` rolls back *every* file if the check fails. `--write` and `gen --output` runs save pre-write undo snapshots (`mercury undo` restores overwritten files and removes newly created ones; opt out with `--no-undo`), `--require-clean-git` protects uncommitted git work, and opt-in `--auto-commit` stages and commits only the files written by Mercury after verified writes. Truncated or empty model output is never applied. Writes are atomic.
 - **Cost-aware.** Each call reports tokens, latency, tokens/sec and USD cost; `--max-cost` caps spend for an invocation.
 
@@ -64,7 +67,7 @@ mercury doctor
 # Edit: one instruction, any number of files, directories, or globs, run in parallel. Prints a diff by default.
 mercury edit src/api.rs -i "add a `timeout_secs: u64` field to Config with default 30"
 mercury edit a.ts b.ts c.ts -i "convert callbacks to async/await" --write
-mercury edit src/*.rs -i "switch to tracing" --confirm --verify "cargo check"  # review each diff and prompt [y/N/a/q] before writing (TTY only; conflicts with --write and --json)
+mercury edit src/*.rs -i "switch to tracing" --confirm --verify "cargo check"  # review each diff and prompt [y/N/a/q] before writing (TTY only; conflicts with --write, --json, and --watch)
 mercury edit "src/**/*.rs" -i "replace log::info! with tracing::info!" --write   # native .gitignore-aware glob & directory expansion (add --include-ignored for ignored/hidden files)
 mercury edit big.py --lines 120:180 -i "add type hints"            # rewrite only a line range
 mercury edit src/*.rs --symbol parse_config -i "return Result"     # target a symbol block across files
@@ -79,11 +82,11 @@ cat src/lib.rs | mercury edit - --filename src/lib.rs -i "add error check"  # st
 mercury fill src/parse.rs src/format.rs --write
 mercury fill src/ --write
 mercury fill app.py --hint "validate the payload and raise ValueError" -c types.py --verify "pytest -q"  # or --instruction-file PATH and --system-file PATH
-mercury fill --watch --write --interval-ms 400 src/                 # poll for saves with MERCURY:FILL (defaults to `.`; NDJSON with --json; Ctrl+C to stop)
+mercury fill --watch --write --interval-ms 400 "src/**/*.rs"        # poll files, directories, or globs for saves with MERCURY:FILL (defaults to `.`; honors --include-ignored and --require-clean-git; conflicts with --confirm; NDJSON with --json; Ctrl+C to stop)
 cat src/lib.rs | mercury fill - --filename src/lib.rs                      # stdin filter mode: writes filled code to stdout
 
 # Gen: free-form generation (prompt from the argument, --prompt-file, or stdin).
-mercury gen --schema user_fixtures.schema.json -o fixtures.json "20 realistic JSON user fixtures with name, email, signup_date"  # structured JSON written atomically (-o/--output; honors --require-clean-git and --no-undo)
+mercury gen --schema user_fixtures.schema.json -o fixtures.json "20 realistic JSON user fixtures with name, email, signup_date"  # structured JSON written atomically (-o/--output; honors --require-clean-git and --no-undo; records an undo snapshot by default)
 mercury gen --prompt-file prompt.txt --system-file system.txt              # load prompt and system prompt from UTF-8 files (still appends piped stdin)
 git diff | mercury gen "write a conventional commit message for this diff"
 mercury gen --code "a Rust fn that parses ISO-8601 durations" -c src/time.rs --no-instructions
@@ -127,7 +130,7 @@ Global flags can be passed before or after a subcommand, and each subcommand's `
 {"id": "b", "op": "edit", "file": "src/b.rs", "instruction": "add doc comments", "symbol": "parse_config", "max_tokens": 1024, "system": "Keep doc comments concise"}
 {"id": "c", "op": "edit", "file": "src/c.rs", "instruction": "update config defaults", "regex": "struct Config\\s*\\{[^}]*\\}", "skip_safety_guards": false}
 {"id": "d", "op": "fill", "file": "src/d.rs", "hint": "implement Display", "max_tokens": 512, "no_instructions": true}
-{"id": "e", "op": "gen",  "prompt": "a regex for semver", "code": true, "temperature": 0.2}
+{"id": "e", "op": "gen",  "prompt": "a regex for semver", "code": true, "temperature": 0.2, "provider": "openrouter", "model": "qwen/qwen3-coder", "max_cost": 0.05}
 {"id": "f", "op": "gen",  "prompt": "3 test users", "schema": "user_fixtures.schema.json", "profile": "careful"}
 ```
 
@@ -227,6 +230,11 @@ max_chars = 512                           # preview cap when content = "preview"
 enabled = false                           # opt-in content-addressed disk response cache (`--cache` / `MERCURY_CACHE=1`)
 # dir = "~/.cache/mercury/responses"      # overrides $XDG_CACHE_HOME/mercury/responses (or set MERCURY_CACHE_DIR)
 ttl_secs = 1209600                        # 14 days (0 disables expiration)
+
+[aliases]
+# Built-in presets: mini -> local:inclusionAI/LLaDA2.1-mini, flash -> zenmux:inclusionai/llada2.1-flash,
+# deepseek -> openrouter:deepseek/deepseek-v4-flash. Use "" in a higher layer to unset an alias.
+fast = "openrouter:qwen/qwen3.7-flash"    # `mercury gen --model fast` selects openrouter + model
 
 [providers.local]
 base_url = "http://127.0.0.1:30000/v1"
