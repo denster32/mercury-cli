@@ -19771,16 +19771,24 @@ fn fill_watch_require_clean_git_refuses_dirty_and_untracked_files() {
     assert_eq!(std::fs::read_to_string(&untracked).unwrap(), untracked_body);
 
     let stdout = String::from_utf8(output.stdout).unwrap();
-    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    // A poll can fall between the two saves, so they may come in one cycle or
+    // two. Either way each file is reported exactly once.
+    let mut reported = Vec::new();
+    for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
+        let cycle: Value = serde_json::from_str(line).expect("valid NDJSON report");
+        assert_eq!(cycle["ok"], false);
+        for file in cycle["files"].as_array().unwrap() {
+            assert_eq!(file["written"], false);
+            assert_eq!(file["error_code"], "dirty_git");
+            reported.push(file["path"].as_str().unwrap().to_string());
+        }
+    }
+    reported.sort();
     assert_eq!(
-        lines.len(),
-        1,
-        "expected exactly 1 suppressed dirty_git cycle, got: {stdout}"
+        reported,
+        ["src/tracked.rs", "src/untracked.rs"],
+        "each dirty file must be reported once, got: {stdout}"
     );
-    let rep: Value = serde_json::from_str(lines[0]).expect("valid NDJSON report");
-    assert_eq!(rep["ok"], false);
-    assert_eq!(rep["files"][0]["written"], false);
-    assert_eq!(rep["files"][0]["error_code"], "dirty_git");
 
     // 2. Config `require_clean_git = true` also enforces the guard without the CLI flag.
     let cfg_guard = dir.path().join("mercury-clean.toml");
