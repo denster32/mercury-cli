@@ -161,6 +161,7 @@ enum Command {
         /// Enforce structured JSON output matching a JSON Schema (file path or inline JSON object).
         #[arg(long, value_name = "SCHEMA_OR_FILE", conflicts_with_all = ["code", "stream"])]
         schema: Option<String>,
+        /// Maximum completion tokens.
         #[arg(long)]
         max_tokens: Option<u32>,
         /// Print text as it arrives (SSE). Not combinable with --code, --schema, --json, --output, or --dry-run.
@@ -300,6 +301,7 @@ enum Command {
         /// Skip project and global config instructions for this call.
         #[arg(long)]
         no_instructions: bool,
+        /// Maximum completion tokens per hole.
         #[arg(long)]
         max_tokens: Option<u32>,
         /// Poll files, directories, or globs for saves containing the fill marker and run fills automatically (incompatible with --confirm).
