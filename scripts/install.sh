@@ -9,12 +9,12 @@ Usage:
   install.sh [--version <tag-or-version>] [--bin-dir <dir>] [--repo <owner/name>]
 
 Examples:
-  install.sh --version v2.0.0-alpha.2
+  install.sh --version v2.0.0-alpha.3
   install.sh --version 1.0.0 --bin-dir "$HOME/.local/bin"
 
 Notes:
   - Omitting --version installs the latest non-prerelease GitHub release.
-  - Prerelease installs require an explicit --version (for example v2.0.0-alpha.2).
+  - Prerelease installs require an explicit --version (for example v2.0.0-alpha.3).
   - Release archives exist for macOS arm64, Linux x86_64 and Linux arm64.
   - Other platforms: cargo install --locked --git https://github.com/denster32/mercury-cli
 EOF
@@ -115,7 +115,7 @@ except urllib.error.HTTPError as exc:
     if exc.code == 404:
         print(
             f"no stable release found for {repo} (GitHub API returned HTTP 404); "
-            "pass --version <tag> (for example --version v2.0.0-alpha.2)",
+            "pass --version <tag> (for example --version v2.0.0-alpha.3)",
             file=sys.stderr,
         )
     elif exc.code in (403, 429):

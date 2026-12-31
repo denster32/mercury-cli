@@ -4,6 +4,8 @@ Notable changes to mercury. The format follows [Keep a Changelog](https://keepac
 
 ## [Unreleased]
 
+## [2.0.0-alpha.3] - 2026-12-31
+
 ### Highlights
 
 - **Keep what passes.** `--keep-passing` reverts only the files that make `--verify` fail, and `--verify-retries N` gives the model a chance to repair them first.
