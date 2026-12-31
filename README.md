@@ -18,10 +18,10 @@ That edits every matching file in parallel, runs the check, and puts everything 
 ## Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/denster32/mercury-cli/main/scripts/install.sh | bash -s -- --version v2.0.0-alpha.2
+curl -fsSL https://raw.githubusercontent.com/denster32/mercury-cli/main/scripts/install.sh | bash -s -- --version v2.0.0-alpha.3
 ```
 
-This README describes `main`, which is ahead of that release. To get everything below, build from source with Rust 1.85 or newer:
+That covers Linux and Apple silicon Macs. Anywhere else, build from source with Rust 1.85 or newer:
 
 ```bash
 cargo install --locked --git https://github.com/denster32/mercury-cli
